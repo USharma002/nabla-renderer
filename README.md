@@ -1,6 +1,13 @@
 # Nabla Renderer
 
-A differentiable, physically-based renderer built in PyTorch. Nabla (∇) computes gradients of rendered images with respect to scene parameters (geometry, materials, textures), so shapes, BSDFs, and textures can be optimized directly from image-space losses.<div align="center">
+[![Blog Post](https://img.shields.io/badge/📖_Blog_Post-Intro_to_Differentiable_Rendering-blue?style=for-the-badge)](https://usharma002.github.io/posts/intro-to-differentiable-rendering/)
+
+*This repository is the official implementation of the tutorial and blog post: [Introduction to Differentiable Rendering](https://usharma002.github.io/posts/intro-to-differentiable-rendering/).*
+
+
+A differentiable, physically-based renderer built in PyTorch. Nabla (∇) computes gradients of rendered images with respect to scene parameters (geometry, materials, textures), so shapes, BSDFs, and textures can be optimized directly from image-space losses.
+
+<div align="center">
 
 | Base Render | Gradient Map |
 | :---: | :---: |
