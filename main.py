@@ -1,8 +1,9 @@
 import os
 import torch
 import matplotlib.pyplot as plt
+from PIL import Image
 
-from diff_render import load_scene_from_xml, PRBPathTracer
+from diff_render import load_scene_from_xml, PathTracer
 
 # Determine device and scene file path
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -13,41 +14,13 @@ if not os.path.exists(scene_path):
 # Load scene & camera
 scene, cam, _ = load_scene_from_xml(scene_path, device=device)
 
-# Enable gradients for specific mesh properties
-red_cube = scene.get_mesh("red_cube")
-red_cube_albedo = red_cube.albedo.detach().clone().requires_grad_(True)
-red_cube.albedo = red_cube_albedo
+# Initialize PathTracer
+integrator = PathTracer(max_depth=4, num_samples=512)
 
-wall = scene.get_mesh("wall")
-wall_roughness = wall.roughness.detach().clone().requires_grad_(True)
-wall.roughness = wall_roughness
+# Render image
+print("Rendering image...")
+with torch.no_grad():
+    img = integrator.sample(scene, cam)
 
-# Initialize PRB Integrator
-integrator = PRBPathTracer(max_depth=3, num_samples=16)
-
-# Primal Pass: Render image
-print("Rendering primal image...")
-img = integrator.sample_path(scene, cam, seed=42)
-
-# Adjoint Pass: Compute loss gradient & perform Path Replay Backpropagation
-target = torch.zeros_like(img)
-dL = 2.0 * (img - target)
-
-print("Running PRB adjoint pass...")
-integrator.sample_adjoint(scene, cam, img, dL)
-
-# Check accumulated gradients
-if red_cube_albedo.grad is not None:
-    print(f"Red Cube Albedo gradient shape: {red_cube_albedo.grad.shape}")
-    print(f"Red Cube Albedo gradient mean magnitude: {red_cube_albedo.grad.abs().mean().item():.6f}")
-
-if wall_roughness.grad is not None:
-    print(f"Wall Roughness gradient shape: {wall_roughness.grad.shape}")
-    print(f"Wall Roughness gradient mean magnitude: {wall_roughness.grad.abs().mean().item():.6f}")
-
-plt.figure(figsize=(6, 6))
-plt.imshow(img.detach().cpu().numpy().clip(0, 1))
-plt.title("PRB Rendered Image")
-plt.axis("off")
-plt.savefig("test_output.png")
-print("Saved render to test_output.png")
+img_np = (img.cpu().numpy().clip(0, 1) ** (1 / 2.2) * 255).astype("uint8")
+Image.fromarray(img_np).save("test_output.png")
