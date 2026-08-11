@@ -1,6 +1,5 @@
 import torch
 
-
 class Ray:
     def __init__(self, origins: torch.Tensor, dirs: torch.Tensor):
         self.origins = origins

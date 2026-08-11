@@ -3,30 +3,31 @@ from .scene import Scene
 from .camera import Camera
 from .ray import Ray
 
-
-def _flip_normal(n, d):
-    """Flip shading normal to face against the ray direction."""
-    return torch.where((n * d).sum(-1, keepdim=True) > 0, -n, n)
-
-
 def L_i(scene: Scene, x, wi, max_depth):
     """Estimate incoming radiance without building an autograd graph."""
     with torch.no_grad():
         L = torch.zeros_like(x)
-        throughput = torch.ones_like(x)
+        β = torch.ones_like(x)
+
         ray = Ray(x, wi)
+
         for _ in range(max_depth):
             si = scene.intersect(ray)
-            valid = si.is_valid()
-            n = _flip_normal(si.n, ray.dirs)
 
-            L += torch.where(valid, throughput * si.emission, 0.0)
-            wi, bsdf_value, bsdf_pdf = si.bsdf.sample(-ray.dirs, n)
-            throughput = torch.where(valid, throughput * bsdf_value / bsdf_pdf, 0.0)
-            ray = Ray(si.p + n * 1e-3, wi)
+            # Direct emission from light sources
+            Le = β * si.emission
+            L = L + torch.where(si.is_valid(), Le, 0.0)
+
+            # Sample BSDF to get new ray direction and update throughput
+            bsdf_wi, bsdf_value, bsdf_pdf = si.bsdf.sample(-ray.dirs, si.n)
+
+            # Update ray for next bounce
+            ray = si.spawn_ray(bsdf_wi)
+            β = torch.where(si.is_valid(), β * bsdf_value / bsdf_pdf, 0.0)
         return L
 
-
+# This only implements the unbiased version, which is O(D^2)
+# Modification is trivial for O(D) biased I version, but not implemented here.
 class RBPathTracer:
     """Radiative Backpropagation (Nimier-David et al. 2020)."""
 
@@ -41,6 +42,7 @@ class RBPathTracer:
 
         for _ in range(self.num_samples):
             rays = camera.sample()
+            # Compute the incoming radiance at the sensor without building an autograd graph
             accum += L_i(scene, rays.origins, rays.dirs, self.max_depth)
 
         return accum / self.num_samples
@@ -52,10 +54,11 @@ class RBPathTracer:
 
         for depth in range(self.max_depth):
             si = scene.intersect(ray)
-            valid = si.is_valid()
-            n = _flip_normal(si.n, ray.dirs)
 
-            Le = torch.where(valid, si.emission, torch.zeros_like(si.emission))
+            # Direct emission from light sources
+            Le = torch.where(si.is_valid(), si.emission, 0.0)
+
+            # if emittance needs optimizaiton, then add gradient to the graph
             if Le.requires_grad:
                 (Le * weight).sum().backward()
 
@@ -63,22 +66,31 @@ class RBPathTracer:
                 break
 
             wo = -ray.dirs.detach()
-            wi, bsdf_value, bsdf_pdf = si.bsdf.sample(wo, n.detach())
-            f_s = si.bsdf.eval(wo, n, wi.detach())
-            y = si.p.detach() + n.detach() * 1e-3
-            Li = L_i(scene, y, wi.detach(), self.max_depth - depth - 1)
+            wi, bsdf_value, bsdf_pdf = si.bsdf.sample(-ray.dirs.detach(), si.n.detach())
 
-            adjoint = torch.where(valid, weight * Li / bsdf_pdf.detach(), 0.0)
-            if f_s.requires_grad:
-                (f_s * adjoint.detach()).sum().backward()
+            # Detached copies of the sampled direction and PDF are used to compute the adjoint contribution
+            β = si.bsdf.eval(wo, si.n, wi.detach())
+            ray = si.spawn_ray(wi.detach())
+
+            # Compute the incoming radiance at the next bounce without building an autograd graph
+            # This is the unbiased version with (D - i - 1) bounces for each estimate making it O(D^2)
+            # Setting this to 1 would give a biased O(D) estimate
+            Li = L_i(scene, ray.origins.detach(), wi.detach(), self.max_depth - depth - 1)
+
+            adjoint = torch.where(si.is_valid(), weight * Li / bsdf_pdf.detach(), 0.0)
+
+            # if bsdf needs optimization, then β.grad += backward(β)
+            if β.requires_grad:
+                (β * adjoint.detach()).sum().backward()
 
             with torch.no_grad():
-                weight = torch.where(valid, weight * bsdf_value / bsdf_pdf, 0.0)
-                ray = Ray(si.p + n * 1e-3, wi)
+                weight = torch.where(si.is_valid(), weight * bsdf_value / bsdf_pdf, 0.0)
+                ray = si.spawn_ray(wi)
 
     def radiative_backprop(self, scene: Scene, camera: Camera, dL):
         """radiative_backprop(π, δ_y): seed each sensor ray with weight = δ_y / num_samples."""
+
         for _ in range(self.num_samples):
             rays = camera.sample()
-            weight = dL / self.num_samples
+            weight = dL / self.num_samples # Adjoint weight for each ray, scaled by the number of samples
             self.radiative_backprop_sample(scene, rays.origins, rays.dirs, weight)

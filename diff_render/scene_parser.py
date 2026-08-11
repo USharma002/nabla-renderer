@@ -3,11 +3,12 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import torch
 import trimesh
+
 from .scene import Scene
 from .camera import Camera
-from .bsdf import DiffuseBSDF, MetallicBSDF, MirrorBSDF, DielectricBSDF
+from .bsdf import DiffuseBSDF, MetallicBSDF, MirrorBSDF, DielectricBSDF, BSDFType
 from .primitives import GeometryData, MaterialData
-from .utils import safe_normalize
+from .utils import normalize
 
 
 class XMLSceneParser:
@@ -108,12 +109,12 @@ class XMLSceneParser:
                     ior = float(child.attrib.get('value', 1.5))
             bsdf_obj = DielectricBSDF(ior=ior, device=self.device)
         elif bsdf_type in ['metallic', 'metal', 'roughconductor']:
-            tint = self.parse_color(elem, [0.85, 0.85, 0.9])
+            albedo = self.parse_color(elem, [0.85, 0.85, 0.9])
             roughness = 0.08
             for child in elem:
                 if child.attrib.get('name') == 'roughness':
                     roughness = float(child.attrib.get('value', 0.08))
-            bsdf_obj = MetallicBSDF(tint=tint, roughness=roughness, device=self.device)
+            bsdf_obj = MetallicBSDF(albedo=albedo, roughness=roughness, device=self.device)
         else:
             bsdf_obj = DiffuseBSDF(albedo=[0.8, 0.8, 0.8], device=self.device)
 
@@ -133,10 +134,10 @@ class XMLSceneParser:
         if hasattr(loaded_mesh, 'vertex_normals') and loaded_mesh.vertex_normals is not None and len(loaded_mesh.vertex_normals) > 0:
             normals = torch.tensor(loaded_mesh.vertex_normals, dtype=torch.float32, device=self.device)
             n0, n1, n2 = normals[faces[:, 0]], normals[faces[:, 1]], normals[faces[:, 2]]
-            n0, n1, n2 = safe_normalize(n0), safe_normalize(n1), safe_normalize(n2)
+            n0, n1, n2 = normalize(n0), normalize(n1), normalize(n2)
         else:
             e1, e2 = v1 - v0, v2 - v0
-            fn = safe_normalize(torch.linalg.cross(e1, e2, dim=-1))
+            fn = normalize(torch.linalg.cross(e1, e2, dim=-1))
             n0, n1, n2 = fn, fn, fn
 
         if hasattr(loaded_mesh, 'visual') and hasattr(loaded_mesh.visual, 'uv') and loaded_mesh.visual.uv is not None and len(loaded_mesh.visual.uv) > 0:
@@ -156,22 +157,26 @@ class XMLSceneParser:
         r = 1.0 / (delta_uv1[:, 0] * delta_uv2[:, 1] - delta_uv1[:, 1] * delta_uv2[:, 0] + 1e-8)
         tan = (delta_pos1 * delta_uv2[:, 1].unsqueeze(-1) - delta_pos2 * delta_uv1[:, 1].unsqueeze(-1)) * r.unsqueeze(-1)
         bitan = (delta_pos2 * delta_uv1[:, 0].unsqueeze(-1) - delta_pos1 * delta_uv2[:, 0].unsqueeze(-1)) * r.unsqueeze(-1)
-        tan = safe_normalize(tan)
-        bitan = safe_normalize(bitan)
+        tan = normalize(tan)
+        bitan = normalize(bitan)
 
         tex_idx_tensor = torch.full((N,), tex_idx, dtype=torch.long, device=self.device)
         normal_idx_tensor = torch.full((N,), normal_idx, dtype=torch.long, device=self.device)
 
-        albedo_vec = bsdf.albedo if hasattr(bsdf, 'albedo') else torch.tensor([0.8, 0.8, 0.8], device=self.device)
+        albedo_val = bsdf.albedo if hasattr(bsdf, 'albedo') else [0.8, 0.8, 0.8]
+        albedo_vec = torch.as_tensor(albedo_val, dtype=torch.float32, device=self.device)
         albedo = albedo_vec.unsqueeze(0).expand(N, 3).contiguous()
 
-        is_metal_val = isinstance(bsdf, (MetallicBSDF, MirrorBSDF))
-        is_metal = torch.full((N,), is_metal_val, dtype=torch.bool, device=self.device)
-        roughness_val = getattr(bsdf, 'roughness', 0.0 if is_metal_val else 1.0)
-        roughness = torch.full((N,), roughness_val, dtype=torch.float32, device=self.device)
+        if isinstance(bsdf, (MetallicBSDF, MirrorBSDF)):
+            bsdf_type_val = int(BSDFType.METALLIC)
+        elif isinstance(bsdf, DielectricBSDF):
+            bsdf_type_val = int(BSDFType.DIELECTRIC)
+        else:
+            bsdf_type_val = int(BSDFType.DIFFUSE)
 
-        is_diel_val = isinstance(bsdf, DielectricBSDF)
-        is_dielectric = torch.full((N,), is_diel_val, dtype=torch.bool, device=self.device)
+        bsdf_type = torch.full((N,), bsdf_type_val, dtype=torch.long, device=self.device)
+        roughness_val = getattr(bsdf, 'roughness', 0.0 if bsdf_type_val == int(BSDFType.METALLIC) else 1.0)
+        roughness = torch.full((N,), roughness_val, dtype=torch.float32, device=self.device)
         ior_val = getattr(bsdf, 'ior', 1.0)
         ior = torch.full((N,), ior_val, dtype=torch.float32, device=self.device)
 
@@ -180,8 +185,9 @@ class XMLSceneParser:
         else:
             emission = torch.zeros(N, 3, dtype=torch.float32, device=self.device)
 
-        geo = GeometryData(v0, v1, v2, n0, n1, n2, uv0, uv1, uv2, tan, bitan)
-        mat = MaterialData(albedo, emission, is_metal, roughness, is_dielectric, ior, tex_idx_tensor, normal_idx_tensor)
+        vertex_ids = torch.as_tensor(faces, dtype=torch.long, device=self.device)
+        geo = GeometryData(v0, v1, v2, n0, n1, n2, uv0, uv1, uv2, tan, bitan, vertex_ids)
+        mat = MaterialData(albedo, emission, bsdf_type, roughness, ior, tex_idx_tensor, normal_idx_tensor)
         return geo, mat
 
     def load(self, xml_path, override_res=None):

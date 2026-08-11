@@ -1,4 +1,5 @@
 import torch
+from tqdm.auto import tqdm
 from .scene import Scene
 from .camera import Camera
 from .ray import Ray
@@ -15,7 +16,7 @@ class PathTracer:
         """Render via path tracing."""
         accum_L = torch.zeros_like(camera.origins)
 
-        for _ in range(self.num_samples):
+        for _ in tqdm(range(self.num_samples), desc="PathTracer"):
             ray = camera.sample()
             β = torch.ones_like(ray.origins) # Path throughput
             L = torch.zeros_like(ray.origins) # Accumulated radiance
@@ -27,14 +28,11 @@ class PathTracer:
                 Le = β * si.emission
                 L = L + torch.where(si.is_valid(), Le, 0.0)
 
-                # flip normal for rays hitting the back face
-                shading_n = torch.where((si.n * ray.dirs).sum(-1, keepdim=True) > 0.0, -si.n, si.n)
-
                 # Sample BSDF to get new ray direction and update throughput
-                bsdf_wi, bsdf_value, bsdf_pdf = si.bsdf.sample(-ray.dirs, shading_n)
+                bsdf_wi, bsdf_value, bsdf_pdf = si.bsdf.sample(-ray.dirs, si.n)
 
                 # Update ray for next bounce
-                ray = Ray(si.p + shading_n * 1e-3, bsdf_wi)
+                ray = si.spawn_ray(bsdf_wi)
                 β = torch.where(si.is_valid(), β * bsdf_value / bsdf_pdf, 0.0)
 
             accum_L += L

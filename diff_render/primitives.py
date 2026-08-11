@@ -1,11 +1,12 @@
 import torch
-import torch.nn.functional as F
-from .ray import Ray
-from .intersection import SurfaceIntersection
-from .bsdf import DiffuseBSDF, MetallicBSDF, MirrorBSDF, DielectricBSDF
-from .utils import safe_normalize
 from dataclasses import dataclass
+
+from .ray import Ray
+from .interaction import SurfaceInteraction
+from .bsdf import CompositeBSDF
+from .utils import normalize
 from .texture import sample_textures, sample_normal_maps
+
 
 @dataclass
 class GeometryData:
@@ -20,107 +21,255 @@ class GeometryData:
     uv2: torch.Tensor
     tan: torch.Tensor
     bitan: torch.Tensor
+    vertex_ids: torch.Tensor | None = None
+
 
 @dataclass
 class MaterialData:
     albedo: torch.Tensor
     emission: torch.Tensor
-    is_metal: torch.Tensor
+    bsdf_type: torch.Tensor
     roughness: torch.Tensor
-    is_dielectric: torch.Tensor
     ior: torch.Tensor
     tex_idx: torch.Tensor
     normal_idx: torch.Tensor
+
 
 def _empty_mesh_data(device):
     empty3 = torch.zeros(0, 3, device=device)
     empty2 = torch.zeros(0, 2, device=device)
     empty1 = torch.zeros(0, device=device)
     empty_long = torch.zeros(0, dtype=torch.long, device=device)
-    geo = GeometryData(empty3, empty3, empty3, empty3, empty3, empty3, empty2, empty2, empty2, empty3, empty3)
-    mat = MaterialData(empty3, empty3, empty1.bool(), empty1, empty1.bool(), empty1, empty_long, empty_long)
-    return geo, mat
 
+    geometry = GeometryData(
+        empty3, empty3, empty3,
+        empty3, empty3, empty3,
+        empty2, empty2, empty2,
+        empty3, empty3,
+    )
 
-class CompositeBSDF:
-    """Routes material sampling through appropriate BSDF based on material type."""
-    
-    def __init__(self, is_metal, albedo, roughness, is_dielectric=None, ior=None):
-        self.is_metal = is_metal
-        self.albedo = albedo
-        self.roughness = roughness
-        self.is_dielectric = is_dielectric if is_dielectric is not None else torch.zeros_like(is_metal)
-        self.ior = ior if ior is not None else torch.ones_like(roughness)
+    material = MaterialData(
+        empty3, empty3,
+        empty_long, empty1,
+        empty1,
+        empty_long, empty_long,
+    )
 
-    def sample(self, wo: torch.Tensor, normal: torch.Tensor):
-        safe_n = safe_normalize(normal)
-        rand_dir = safe_normalize(torch.randn_like(safe_n))
-        rand_uv = torch.rand_like(safe_n[..., :2])
-
-        wi_diffuse, val_diffuse, pdf_diffuse = DiffuseBSDF.sample(self.albedo, wo, safe_n, rand_dir)
-        wi_metallic, val_metallic, pdf_metallic = MetallicBSDF.sample(self.albedo, self.roughness, wo, safe_n, rand_uv)
-        wi_dielectric, val_dielectric, pdf_dielectric = DielectricBSDF.sample(self.albedo, self.ior, wo, safe_n, rand_uv)
-
-        is_m = self.is_metal.unsqueeze(-1)
-        is_d = self.is_dielectric.unsqueeze(-1)
-        
-        wi = torch.where(is_m, wi_metallic, torch.where(is_d, wi_dielectric, wi_diffuse))
-        val_out = torch.where(is_m, val_metallic, torch.where(is_d, val_dielectric, val_diffuse))
-        pdf_out = torch.where(is_m, pdf_metallic, torch.where(is_d, pdf_dielectric, pdf_diffuse))
-
-        value = torch.nan_to_num(val_out, nan=0.0, posinf=0.0, neginf=0.0)
-        pdf = torch.nan_to_num(pdf_out, nan=0.0, posinf=0.0, neginf=0.0)
-        return wi, value, pdf
-
-    def eval(self, wo: torch.Tensor, normal: torch.Tensor, wi: torch.Tensor):
-        safe_n = safe_normalize(normal)
-        
-        val_diffuse = DiffuseBSDF.eval(self.albedo, wo, safe_n, wi)
-        val_metallic = MetallicBSDF.eval(self.albedo, self.roughness, wo, safe_n, wi)
-        val_dielectric = DielectricBSDF.eval(self.albedo, self.ior, wo, safe_n, wi)
-        
-        is_m = self.is_metal.unsqueeze(-1)
-        is_d = self.is_dielectric.unsqueeze(-1)
-        
-        val_out = torch.where(is_m, val_metallic, torch.where(is_d, val_dielectric, val_diffuse))
-        return torch.nan_to_num(val_out, nan=0.0, posinf=0.0, neginf=0.0)
-
-    def pdf(self, wo: torch.Tensor, normal: torch.Tensor, wi: torch.Tensor):
-        safe_n = safe_normalize(normal)
-        
-        pdf_diffuse = DiffuseBSDF.pdf(wo, safe_n, wi)
-        pdf_metallic = MetallicBSDF.pdf(self.roughness, wo, safe_n, wi)
-        pdf_dielectric = DielectricBSDF.pdf(self.ior, wo, safe_n, wi)
-        
-        is_m = self.is_metal.unsqueeze(-1)
-        is_d = self.is_dielectric.unsqueeze(-1)
-        
-        pdf_out = torch.where(is_m, pdf_metallic, torch.where(is_d, pdf_dielectric, pdf_diffuse))
-        return torch.nan_to_num(pdf_out, nan=0.0, posinf=0.0, neginf=0.0)
+    return geometry, material
 
 
 class Mesh:
     """Triangle mesh with BVH acceleration."""
-    
-    def __init__(self, parts, textures=None, normal_maps=None, leaf_size=4, device='cuda'):
+
+    def __init__(self, parts, textures=None, normal_maps=None, leaf_size=4, device="cuda"):
         self.parts = parts
-        self.textures = textures if textures is not None else []
-        self.normal_maps = normal_maps if normal_maps is not None else []
+        self.textures = textures or []
+        self.normal_maps = normal_maps or []
         self.leaf_size = leaf_size
         self._bvh = None
+        self._edge_adjacency = None
+        self._boundary_vertex_normals = None
+
+    def _build_topology(self, vertices):
+        adjacency = torch.full(
+            (vertices.shape[0], 3), -1,
+            dtype=torch.long,
+            device=vertices.device,
+        )
+
+        edge_faces = {}
+        vertex_faces = {}
+        positions = vertices.detach().cpu()
+
+        face_offset = 0
+
+        for part_id, (geo, _, _) in enumerate(self.parts):
+            face_count = geo.v0.shape[0]
+
+            if geo.vertex_ids is None:
+                ids = [
+                    [(part_id, *positions[face_offset + f, c].tolist()) for c in range(3)]
+                    for f in range(face_count)
+                ]
+            else:
+                ids = [
+                    [(part_id, vertex_id) for vertex_id in face]
+                    for face in geo.vertex_ids.detach().cpu().tolist()
+                ]
+
+            for local_face, face_ids in enumerate(ids):
+                face = face_offset + local_face
+
+                for vertex_id in face_ids:
+                    vertex_faces.setdefault(vertex_id, []).append(face)
+
+                for edge, (i, j) in enumerate(((0, 1), (1, 2), (2, 0))):
+                    key = tuple(sorted((face_ids[i], face_ids[j])))
+                    edge_faces.setdefault(key, []).append((face, edge))
+
+            face_offset += face_count
+
+        face_normals = normalize(torch.linalg.cross(
+            vertices[:, 1] - vertices[:, 0],
+            vertices[:, 2] - vertices[:, 0],
+            dim=-1,
+        ))
+
+        boundary_normals = torch.empty_like(vertices)
+        face_offset = 0
+
+        for part_id, (geo, _, _) in enumerate(self.parts):
+            face_count = geo.v0.shape[0]
+
+            if geo.vertex_ids is None:
+                ids = [
+                    [(part_id, *positions[face_offset + f, c].tolist()) for c in range(3)]
+                    for f in range(face_count)
+                ]
+            else:
+                ids = [
+                    [(part_id, vertex_id) for vertex_id in face]
+                    for face in geo.vertex_ids.detach().cpu().tolist()
+                ]
+
+            for local_face, face_ids in enumerate(ids):
+                face = face_offset + local_face
+
+                for corner, vertex_id in enumerate(face_ids):
+                    boundary_normals[face, corner] = normalize(
+                        face_normals[vertex_faces[vertex_id]].mean(dim=0)
+                    )
+
+            face_offset += face_count
+
+        for edges in edge_faces.values():
+            if len(edges) != 2:
+                continue
+
+            (face0, edge0), (face1, edge1) = edges
+            adjacency[face0, edge0] = face1
+            adjacency[face1, edge1] = face0
+
+        return adjacency, boundary_normals.detach()
 
     def build_bvh(self):
         from .bvh import BVHTree
-        v0 = torch.cat([p[0].v0 for p in self.parts])
-        if v0.shape[0] > 0:
-            v1 = torch.cat([p[0].v1 for p in self.parts])
-            v2 = torch.cat([p[0].v2 for p in self.parts])
-            self._bvh = BVHTree(
-                v0.detach(), v1.detach(), v2.detach(),
-                max_leaf_size=self.leaf_size
-            )
 
-    def intersect(self, ray: Ray) -> SurfaceIntersection:
+        v0 = torch.cat([geo.v0 for geo, _, _ in self.parts])
+
+        if not len(v0):
+            return
+
+        v1 = torch.cat([geo.v1 for geo, _, _ in self.parts])
+        v2 = torch.cat([geo.v2 for geo, _, _ in self.parts])
+
+        vertices = torch.stack((v0, v1, v2), dim=1)
+
+        self._edge_adjacency, self._boundary_vertex_normals = self._build_topology(vertices)
+
+        self._bvh = BVHTree(
+            v0.detach(), v1.detach(), v2.detach(),
+            max_leaf_size=self.leaf_size,
+        )
+
+    def boundary_vertex_normals(self, triangle_id):
+        return self._boundary_vertex_normals[triangle_id.clamp(min=0)]
+
+    def silhouette_vertices(self, triangle_id, ray_dir):
+        v0 = torch.cat([geo.v0 for geo, _, _ in self.parts]).detach()
+        v1 = torch.cat([geo.v1 for geo, _, _ in self.parts]).detach()
+        v2 = torch.cat([geo.v2 for geo, _, _ in self.parts]).detach()
+
+        face_normals = normalize(torch.linalg.cross(v1 - v0, v2 - v0, dim=-1))
+
+        orig_shape = triangle_id.shape
+        triangle_id = triangle_id.reshape(-1)
+        ray_dir = ray_dir.reshape(-1, 3).detach()
+
+        safe_id = triangle_id.clamp(min=0)
+        neighbors = self._edge_adjacency[safe_id]
+        neighbor_normals = face_normals[neighbors.clamp(min=0)]
+
+        back_facing = (neighbor_normals * ray_dir.unsqueeze(-2)).sum(-1) >= 0
+        silhouette = (neighbors < 0) | back_facing
+
+        e0, e1, e2 = silhouette.unbind(-1)
+        vertices = torch.stack((e0 | e2, e0 | e1, e1 | e2), dim=-1)
+        vertices &= (triangle_id >= 0).unsqueeze(-1)
+
+        return vertices.reshape(*orig_shape, 3)
+
+    def _intersect_bvh(self, ray_o, ray_d):
+        v0 = torch.cat([geo.v0 for geo, _, _ in self.parts])
+        v1 = torch.cat([geo.v1 for geo, _, _ in self.parts])
+        v2 = torch.cat([geo.v2 for geo, _, _ in self.parts])
+
+        t, u, v, tri_idx, hit = self._bvh.intersect(
+            ray_o.detach(), ray_d.detach(),
+            v0.detach(), v1.detach(), v2.detach(),
+        )
+
+        idx = tri_idx.clamp(min=0)
+        return v0[idx], v1[idx], v2[idx], t, u, v, tri_idx, hit, idx
+
+    def _differentiable_intersection(self, ray_o, ray_d, v0, v1, v2, u, v, t, hit):
+        e1, e2 = v1 - v0, v2 - v0
+
+        h = torch.linalg.cross(ray_d, e2, dim=-1)
+        a = (e1 * h).sum(-1, keepdim=True)
+        f = 1.0 / torch.where(a >= 0, a + 1e-8, a - 1e-8)
+
+        s = ray_o - v0
+        u_new = f * (s * h).sum(-1, keepdim=True)
+
+        q = torch.linalg.cross(s, e1, dim=-1)
+        v_new = f * (ray_d * q).sum(-1, keepdim=True)
+        t_new = f * (e2 * q).sum(-1, keepdim=True)
+
+        u = torch.where(hit, u_new.squeeze(-1), u)
+        v = torch.where(hit, v_new.squeeze(-1), v)
+        t = torch.where(hit, t_new.squeeze(-1), t)
+
+        return 1 - u - v, u, v, t
+
+    def _surface_properties(self, idx, w, u, v, hit):
+        geometry = [p[0] for p in self.parts]
+        materials = [p[1] for p in self.parts]
+
+        albedo = torch.cat([m.albedo for m in materials])[idx]
+        emission = torch.cat([m.emission for m in materials])[idx]
+
+        bsdf_type = torch.cat([m.bsdf_type for m in materials])[idx]
+        roughness = torch.cat([m.roughness for m in materials])[idx]
+        ior = torch.cat([m.ior for m in materials])[idx]
+
+        tex_idx = torch.cat([m.tex_idx for m in materials])
+        normal_idx = torch.cat([m.normal_idx for m in materials])
+
+        normal = normalize(
+            w[..., None] * torch.cat([g.n0 for g in geometry])[idx]
+            + u[..., None] * torch.cat([g.n1 for g in geometry])[idx]
+            + v[..., None] * torch.cat([g.n2 for g in geometry])[idx]
+        )
+
+        if len(self.textures) or len(self.normal_maps):
+            uv0 = torch.cat([g.uv0 for g in geometry])[idx]
+            uv1 = torch.cat([g.uv1 for g in geometry])[idx]
+            uv2 = torch.cat([g.uv2 for g in geometry])[idx]
+            uv = w[..., None] * uv0 + u[..., None] * uv1 + v[..., None] * uv2
+
+            if len(self.textures):
+                albedo = sample_textures(uv, tex_idx[idx], self.textures, albedo)
+
+            if len(self.normal_maps):
+                T = torch.cat([g.tan for g in geometry])[idx]
+                normal = sample_normal_maps(uv, normal_idx[idx], self.normal_maps, normal, T)
+
+        emission = emission * hit[..., None]
+
+        return albedo, emission, normal, bsdf_type, roughness, ior
+
+    def intersect(self, ray: Ray) -> SurfaceInteraction:
         if self._bvh is None:
             self.build_bvh()
 
@@ -128,99 +277,66 @@ class Mesh:
         ray_o = ray.origins.reshape(-1, 3)
         ray_d = ray.dirs.reshape(-1, 3)
 
-        v0_full = torch.cat([p[0].v0 for p in self.parts])
-        v1_full = torch.cat([p[0].v1 for p in self.parts])
-        v2_full = torch.cat([p[0].v2 for p in self.parts])
-
-        t, u, v, tri_idx, hit = self._bvh.intersect(
-            ray_o.detach(), ray_d.detach(),
-            v0_full.detach(), v1_full.detach(), v2_full.detach()
+        v0, v1, v2, t, u, v, tri_idx, hit, idx = self._intersect_bvh(ray_o, ray_d)
+        w, u, v, t = self._differentiable_intersection(
+            ray_o, ray_d, v0, v1, v2, u, v, t, hit
         )
 
-        idx = torch.clamp(tri_idx, min=0)
-        v0, v1, v2 = v0_full[idx], v1_full[idx], v2_full[idx]
-        
-        # Differentiable re-evaluation of intersection (Möller-Trumbore)
-        e1, e2 = v1 - v0, v2 - v0
-        h = torch.linalg.cross(ray_d, e2, dim=-1)
-        a = (e1 * h).sum(dim=-1, keepdim=True)
-        f_inv = 1.0 / torch.where(a >= 0, a + 1e-8, a - 1e-8)
-        
-        s = ray_o - v0
-        u_re = f_inv * (s * h).sum(dim=-1, keepdim=True)
-        q = torch.linalg.cross(s, e1, dim=-1)
-        v_re = f_inv * (ray_d * q).sum(dim=-1, keepdim=True)
-        t_re = f_inv * (e2 * q).sum(dim=-1, keepdim=True)
+        hit_pos = w[..., None] * v0 + u[..., None] * v1 + v[..., None] * v2
 
-        u = torch.where(hit, u_re.squeeze(-1), u)
-        v = torch.where(hit, v_re.squeeze(-1), v)
-        t = torch.where(hit, t_re.squeeze(-1), t)
+        detached_w, detached_u, detached_v = w.detach(), u.detach(), v.detach()
+        motion_pos = (
+            detached_w[..., None] * v0
+            + detached_u[..., None] * v1
+            + detached_v[..., None] * v2
+        )
+        motion_pos = torch.nan_to_num(motion_pos)
 
-        w = 1.0 - u - v
-        hit_pos = w.unsqueeze(-1) * v0 + u.unsqueeze(-1) * v1 + v.unsqueeze(-1) * v2
+        geometric_normal = normalize(torch.linalg.cross(
+            v1 - v0, v2 - v0, dim=-1
+        ))
+        default_normal = torch.tensor([0., 1., 0.], device=ray_o.device)
+        geometric_normal = torch.where(hit[..., None], geometric_normal, default_normal)
 
-        n0_full = torch.cat([p[0].n0 for p in self.parts])
-        n1_full = torch.cat([p[0].n1 for p in self.parts])
-        n2_full = torch.cat([p[0].n2 for p in self.parts])
-        n0, n1, n2 = n0_full[idx], n1_full[idx], n2_full[idx]
-        normal = safe_normalize(w.unsqueeze(-1) * n0 + u.unsqueeze(-1) * n1 + v.unsqueeze(-1) * n2)
-        normal = torch.where(hit.unsqueeze(-1), normal, torch.tensor([0.0, 1.0, 0.0], device=ray_o.device))
+        color, emit, normal, bsdf_type, roughness, ior = self._surface_properties(
+            idx, w, u, v, hit
+        )
 
-        albedo_full = torch.cat([p[1].albedo for p in self.parts])
-        color = albedo_full[idx]
-        
-        tex_idx_full = torch.cat([p[1].tex_idx for p in self.parts])
-        norm_idx_full = torch.cat([p[1].normal_idx for p in self.parts])
-        
-        # Texture and Normal Mapping
-        has_tex = tex_idx_full is not None and len(self.textures) > 0
-        has_nmap = norm_idx_full is not None and len(self.normal_maps) > 0
-        
-        uv0_sample = self.parts[0][0].uv0
-        if uv0_sample is not None and (has_tex or has_nmap):
-            uv0_full = torch.cat([p[0].uv0 for p in self.parts])
-            uv1_full = torch.cat([p[0].uv1 for p in self.parts])
-            uv2_full = torch.cat([p[0].uv2 for p in self.parts])
-            uv0, uv1, uv2 = uv0_full[idx], uv1_full[idx], uv2_full[idx]
-            uv = w.unsqueeze(-1) * uv0 + u.unsqueeze(-1) * uv1 + v.unsqueeze(-1) * uv2
-
-            if has_tex:
-                color = sample_textures(uv, tex_idx_full[idx], self.textures, color)
-
-            if has_nmap:
-                tan_full = torch.cat([p[0].tan for p in self.parts])
-                bitan_full = torch.cat([p[0].bitan for p in self.parts])
-                T, B = tan_full[idx], bitan_full[idx]
-                normal = sample_normal_maps(uv, norm_idx_full[idx], self.normal_maps, normal, T, B)
-
-        emit_full = torch.cat([p[1].emission for p in self.parts])
-        emit = emit_full[idx] * hit.unsqueeze(-1).float()
-        
-        is_metal_full = torch.cat([p[1].is_metal for p in self.parts])
-        roughness_full = torch.cat([p[1].roughness for p in self.parts])
-        is_diel_full = torch.cat([p[1].is_dielectric for p in self.parts])
-        ior_full = torch.cat([p[1].ior for p in self.parts])
-        
-        is_m = is_metal_full[idx]
-        roughness = roughness_full[idx]
-        is_d = is_diel_full[idx]
-        ior = ior_full[idx]
+        normal = torch.where(hit[..., None], normal, default_normal)
         t = torch.where(hit, t, torch.full_like(t, 1e6))
 
-        hit_pos = torch.nan_to_num(hit_pos, nan=0.0, posinf=0.0, neginf=0.0)
-        normal = torch.nan_to_num(normal, nan=0.0, posinf=0.0, neginf=0.0)
-        emit = torch.nan_to_num(emit, nan=0.0, posinf=0.0, neginf=0.0)
+        hit_pos = torch.nan_to_num(hit_pos)
+        normal = torch.nan_to_num(normal)
+        emit = torch.nan_to_num(emit)
 
-        # Restore original tensor shapes
-        def unflatten(x, extra=()):
+        obj_ids = torch.cat([
+            torch.full((geo.v0.shape[0],), i, dtype=torch.long, device=ray_o.device)
+            for i, (geo, _, _) in enumerate(self.parts)
+        ])[idx]
+
+        obj_ids = torch.where(hit, obj_ids, torch.full_like(obj_ids, -1))
+        triangle_id = torch.where(hit, tri_idx, torch.full_like(tri_idx, -1))
+        barycentric = torch.stack((w, u, v), dim=-1)
+
+        def reshape(x, extra=()):
             return x.reshape(*lead_shape, *extra)
 
         bsdf = CompositeBSDF(
-            unflatten(is_m), unflatten(color, (3,)), unflatten(roughness), 
-            unflatten(is_d), unflatten(ior)
+            reshape(bsdf_type),
+            reshape(color, (3,)),
+            reshape(roughness),
+            reshape(ior),
         )
-        
-        return SurfaceIntersection(
-            t=unflatten(t), normals=unflatten(normal, (3,)), hit_pos=unflatten(hit_pos, (3,)), 
-            color=unflatten(color, (3,)), emission=unflatten(emit, (3,)), bsdf=bsdf
+
+        return SurfaceInteraction(
+            t=reshape(t),
+            p=reshape(hit_pos, (3,)),
+            n=reshape(normal, (3,)),
+            emission=reshape(emit, (3,)),
+            bsdf=bsdf,
+            motion_pos=reshape(motion_pos, (3,)),
+            shape=reshape(obj_ids),
+            prim_index=reshape(triangle_id),
+            uv=reshape(barycentric, (3,)),
+            geometric_normal=reshape(geometric_normal, (3,)),
         )

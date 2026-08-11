@@ -1,7 +1,6 @@
 import torch
 
-
-def safe_normalize(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
-    """Safe normalization that won't backprop through zero-magnitude vectors."""
+def normalize(x, dim=-1, eps=1e-6):
+    # normalize with a small epsilon to avoid division by zero
     norm = torch.sqrt(torch.sum(x * x, dim=dim, keepdim=True) + eps)
     return x / norm

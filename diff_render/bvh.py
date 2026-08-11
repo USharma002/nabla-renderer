@@ -54,6 +54,7 @@ void bvh_intersect_kernel(
         float3 bmin = box_min[node_id];
         float3 bmax = box_max[node_id];
 
+        // Compute intersection of ray with AABB
         float t1x = (bmin.x - o.x) * inv_d.x;
         float t2x = (bmax.x - o.x) * inv_d.x;
         float t1y = (bmin.y - o.y) * inv_d.y;
@@ -64,6 +65,7 @@ void bvh_intersect_kernel(
         float tnear = fmaxf(fmaxf(fminf(t1x, t2x), fminf(t1y, t2y)), fminf(t1z, t2z));
         float tfar  = fminf(fminf(fmaxf(t1x, t2x), fmaxf(t1y, t2y)), fmaxf(t1z, t2z));
 
+        // If the ray intersects the bounding box, check for triangles or traverse children
         if (tfar >= tnear && tfar > 0.0f && tnear < best_t) {
             int cnt = tri_count[node_id];
             if (cnt > 0) {
