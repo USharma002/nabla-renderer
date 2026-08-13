@@ -7,9 +7,9 @@ from diff_render import load_scene_from_xml, PathTracer
 
 # Determine device and scene file path
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
-scene_path = os.path.join(os.path.dirname(__file__), "scenes", "box_cubes", "box_cubes.xml")
+scene_path = os.path.join(os.path.dirname(__file__), "scenes", "cbox", "cbox.xml")
 if not os.path.exists(scene_path):
-    scene_path = os.path.join(os.path.dirname(__file__), "scenes", "box_cubes", "scene.xml")
+    scene_path = os.path.join(os.path.dirname(__file__), "scenes", "cbox", "cbox.xml")
 
 # Load scene & camera
 scene, cam, _ = load_scene_from_xml(scene_path, device=device)

@@ -219,15 +219,23 @@ class DielectricBSDF(BSDF):
 
         reflect = torch.stack((-wo[..., 0], -wo[..., 1], wo[..., 2]), dim=-1)
 
-        # if total internal reflection occurs, we must reflect
-        reflect_sample = (rand_uv[..., 0:1] < fresnel) | tir
+        # APPENDIX A: Correcting Non-Differentiable Sampling Procedures
+        # Branch using the detached probability to avoid non-differentiable operations
+        fresnel_0 = fresnel.detach()
+        reflect_sample = (rand_uv[..., 0:1] < fresnel_0) | tir
 
         wi = torch.where(reflect_sample, reflect, refract)
 
-        pdf = torch.where(reflect_sample, fresnel, 1.0 - fresnel)
-        pdf = torch.where(tir, torch.ones_like(pdf), pdf)
+        # Multiply the path by the differentiable weight f(θ) / f(θ_0)
+        weight = torch.where(reflect_sample, 
+                             fresnel / fresnel_0.clamp(min=1e-6), 
+                             (1.0 - fresnel) / (1.0 - fresnel_0).clamp(min=1e-6))
+        weight = torch.where(tir, torch.ones_like(weight), weight)
 
-        return wi, self.albedo * pdf, pdf
+        # For Dirac BSDFs, we return the path weight as the BSDF value (with pdf=1.0)
+        pdf = torch.ones_like(weight)
+
+        return wi, self.albedo * weight, pdf
 
     def eval(self, wo: torch.Tensor, wi: torch.Tensor):
         return torch.zeros_like(self.albedo)
@@ -250,9 +258,20 @@ class CompositeBSDF:
 
     @property
     def roughness(self) -> torch.Tensor:
-        """Per-pixel roughness: metallic roughness for metallic surfaces, 1.0 for all others."""
+        """Per-pixel roughness: metallic roughness for metallic surfaces, 0.0 for dielectrics/mirrors, 1.0 for diffuse."""
         is_m = self.bsdf_type == BSDFType.METALLIC
-        return torch.where(is_m, self.metallic.roughness, torch.ones_like(self.metallic.roughness))
+        is_d = self.bsdf_type == BSDFType.DIFFUSE
+        # Diffuse is fully rough (1.0). Metallic uses its own roughness. Dielectric and Mirror are perfectly smooth (0.0).
+        return torch.where(
+            is_m, self.metallic.roughness,
+            torch.where(is_d, torch.ones_like(self.metallic.roughness), torch.zeros_like(self.metallic.roughness))
+        )
+        
+    @property
+    def is_dirac(self) -> torch.Tensor:
+        """Returns True for purely specular Dirac BSDFs (Dielectric and Mirror)."""
+        # CompositeBSDF currently supports Dielectric as its only Dirac delta BSDF.
+        return self.bsdf_type == BSDFType.DIELECTRIC
         
     def _frames(self, wo: torch.Tensor, normal: torch.Tensor):
         normal = normalize(normal)

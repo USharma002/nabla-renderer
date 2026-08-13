@@ -32,7 +32,7 @@ A differentiable, physically-based renderer built in PyTorch. Nabla (∇) comput
 - **Live scene editing (`MeshProxy`)**: read/write any per-triangle attribute directly (vertices, normals, albedo, roughness, IOR, UVs), with automatic BVH rebuilds on geometry edits.
 - **Chunked Monte Carlo path tracer**: BSDF-sampled unidirectional path tracing, batched in chunks to control memory at high sample counts.
 - **Gradient estimators**: Finite Differences (ground truth reference), PyTorch Autodiff (AD), **Path Replay Backpropagation (PRB)**, and **Radiative Backpropagation (RB)** for memory-efficient gradient computation.
-- **Boundary-aware estimators (coming soon)**: Primary edge sampling, Loubet et al. reparameterization, and silhouette projection.
+- **Boundary-aware estimators**: Consistent / Biased Warp (Bangaru et al. 2020) [Primary Silhouettes], Reparameterization (Loubet et al. 2019) [No Control Variates].
 
 ### Planned Features
 
@@ -42,6 +42,12 @@ A differentiable, physically-based renderer built in PyTorch. Nabla (∇) comput
 - **Many-Worlds inverse rendering** (Zhang et al. 2025): superposed surface hypotheses for optimization robustness from empty/occluded starting scenes.
 
 ## Gradient Validation
+
+### Teapot: Boundary & Discontinuity Estimators
+
+| Base Render | Finite Difference (Baseline) | Consistent / Biased Warp (Bangaru et al. 2020) [Primary Silhouettes] | Reparameterization (Loubet et al. 2019) [No Control Variates] |
+| :---: | :---: | :---: | :---: |
+| <img src="assets/teapot/boundary/primal.png" width="100%"> | <img src="assets/teapot/boundary/fd_grad_coolwarm.png" width="100%"> | <img src="assets/teapot/boundary/warp_jvp_coolwarm.png" width="100%"> | <img src="assets/teapot/boundary/reparam_jvp_coolwarm.png" width="100%"> |
 
 ### Cornell Box Bunny: Translation Gradients
 

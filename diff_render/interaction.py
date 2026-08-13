@@ -32,15 +32,14 @@ class SurfaceInteraction:
         return ((self.t < 1e5) & (self.t > 0)).unsqueeze(-1)
 
     def oriented_n(self, ray_dir: torch.Tensor) -> torch.Tensor:
-        """Return the shading normal oriented to face the incoming ray.
-
-        Flips ``self.n`` when the ray and normal point in the same hemisphere
-        (i.e. the ray is hitting the back face of the surface), matching the
-        Mitsuba convention used before evaluating any BSDF.
-        """
         return torch.where((self.n * ray_dir).sum(-1, keepdim=True) > 0.0, -self.n, self.n)
 
     def spawn_ray(self, direction: torch.Tensor, eps: float = 1e-3) -> "Ray":
-        """Spawn a new ray from the surface, offset along the geometric normal."""
-        origin = self.p + eps * self.geometric_n
+        """Spawn a new ray from the surface, offset along the normal towards the outgoing direction."""
+        normal = torch.where(
+            (direction * self.geometric_n).sum(-1, keepdim=True) >= 0.0,
+            self.geometric_n,
+            -self.geometric_n,
+        )
+        origin = self.p + eps * normal
         return Ray(origin, direction)

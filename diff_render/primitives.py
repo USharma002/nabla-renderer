@@ -165,7 +165,8 @@ class Mesh:
 
         vertices = torch.stack((v0, v1, v2), dim=1)
 
-        self._edge_adjacency, self._boundary_vertex_normals = self._build_topology(vertices)
+        if self._edge_adjacency is None or self._boundary_vertex_normals is None:
+            self._edge_adjacency, self._boundary_vertex_normals = self._build_topology(vertices)
 
         self._bvh = BVHTree(
             v0.detach(), v1.detach(), v2.detach(),

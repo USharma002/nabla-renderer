@@ -53,9 +53,9 @@ class MeshProxy:
         geo, _, _ = self._part
         offset = torch.as_tensor(offset, dtype=torch.float32, device=geo.v0.device)
 
-        geo.v0 += offset
-        geo.v1 += offset
-        geo.v2 += offset
+        geo.v0 = geo.v0 + offset
+        geo.v1 = geo.v1 + offset
+        geo.v2 = geo.v2 + offset
 
         self._scene._mesh.build_bvh()
 

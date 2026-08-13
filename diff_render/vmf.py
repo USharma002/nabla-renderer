@@ -12,7 +12,7 @@ def vmf_sample(mean_dir: torch.Tensor, kappa: float | torch.Tensor = 1000.0) -> 
     kappa = torch.as_tensor(kappa, device=device, dtype=dtype)
 
     # Sample cos(theta) from the inverse CDF.
-    u1 = torch.rand(*shape, 1, device=device, dtype=dtype)
+    u1 = torch.rand(*shape, 1, device=device, dtype=dtype).clamp(min=1e-7)
     u2 = torch.rand(*shape, 1, device=device, dtype=dtype)
 
     exp_minus_2kappa = torch.exp(-2.0 * kappa)
