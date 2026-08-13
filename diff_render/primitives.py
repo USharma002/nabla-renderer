@@ -1,4 +1,5 @@
 import torch
+import numpy as np
 from dataclasses import dataclass
 
 from .ray import Ray
@@ -74,73 +75,68 @@ class Mesh:
         device = vertices.device
         N = vertices.shape[0]
         
-        adjacency = torch.full((N, 3), -1, dtype=torch.long, device=device)
-        boundary_normals = torch.zeros((N, 3, 3), dtype=torch.float32, device=device)
+        adjacency = np.full((N, 3), -1, dtype=np.int64)
+        boundary_normals = np.zeros((N, 3, 3), dtype=np.float32)
         
-        face_normals = normalize(torch.linalg.cross(
-            vertices[:, 1] - vertices[:, 0],
-            vertices[:, 2] - vertices[:, 0],
-            dim=-1,
-        ))
+        verts_np = vertices.detach().cpu().numpy()
+        face_normals = np.cross(
+            verts_np[:, 1] - verts_np[:, 0],
+            verts_np[:, 2] - verts_np[:, 0]
+        )
+        fn_norm = np.linalg.norm(face_normals, axis=-1, keepdims=True)
+        face_normals = face_normals / np.maximum(fn_norm, 1e-8)
         
         face_offset = 0
-        
-        for part_id, (geo, _, _) in enumerate(self.parts):
+        for geo, _, _ in self.parts:
             face_count = geo.v0.shape[0]
             if face_count == 0:
                 continue
                 
-            v = vertices[face_offset:face_offset+face_count]
-            f_n = face_normals[face_offset:face_offset+face_count]
+            v = verts_np[face_offset:face_offset + face_count]
+            f_n = face_normals[face_offset:face_offset + face_count]
             
             if geo.vertex_ids is None:
                 v_flat = v.reshape(-1, 3)
-                _, inverse_indices = torch.unique(v_flat, dim=0, return_inverse=True)
+                _, inverse_indices = np.unique(v_flat, axis=0, return_inverse=True)
                 faces = inverse_indices.reshape(-1, 3)
             else:
-                faces = geo.vertex_ids.to(device)
+                faces = geo.vertex_ids.cpu().numpy()
                 
-            num_vertices = faces.max().item() + 1
+            num_vertices = int(faces.max()) + 1
             
-            v_normals = torch.zeros((num_vertices, 3), dtype=torch.float32, device=device)
-            v_normals.index_add_(0, faces[:, 0], f_n)
-            v_normals.index_add_(0, faces[:, 1], f_n)
-            v_normals.index_add_(0, faces[:, 2], f_n)
-            v_normals = normalize(v_normals)
+            # Accumulate adjacent face normals to get smooth vertex normals
+            v_normals = np.zeros((num_vertices, 3), dtype=np.float32)
+            np.add.at(v_normals, faces[:, 0], f_n)
+            np.add.at(v_normals, faces[:, 1], f_n)
+            np.add.at(v_normals, faces[:, 2], f_n)
+            vn_norm = np.linalg.norm(v_normals, axis=-1, keepdims=True)
+            v_normals = v_normals / np.maximum(vn_norm, 1e-8)
             
-            part_boundary_normals = v_normals[faces]
-            boundary_normals[face_offset:face_offset+face_count] = part_boundary_normals
+            boundary_normals[face_offset:face_offset + face_count] = v_normals[faces]
             
-            e0 = torch.stack((faces[:, 0], faces[:, 1]), dim=-1)
-            e1 = torch.stack((faces[:, 1], faces[:, 2]), dim=-1)
-            e2 = torch.stack((faces[:, 2], faces[:, 0]), dim=-1)
-            
-            edges = torch.stack((e0, e1, e2), dim=1)
-            edges, _ = torch.sort(edges, dim=-1)
-            
-            edges_flat = edges.reshape(-1, 2)
-            edge_ids = edges_flat[:, 0] * num_vertices + edges_flat[:, 1]
-            
-            sorted_edge_ids, sort_idx = torch.sort(edge_ids)
-            is_duplicate = sorted_edge_ids[:-1] == sorted_edge_ids[1:]
-            
-            dup_indices = is_duplicate.nonzero(as_tuple=True)[0]
-            
-            edge1_idx = sort_idx[dup_indices]
-            edge2_idx = sort_idx[dup_indices + 1]
-            
-            f1 = (edge1_idx // 3) + face_offset
-            e1_local = edge1_idx % 3
-            
-            f2 = (edge2_idx // 3) + face_offset
-            e2_local = edge2_idx % 3
-            
-            adjacency[f1, e1_local] = f2
-            adjacency[f2, e2_local] = f1
-            
+            # Map edge tuples to (face_index, local_edge_index) for fast adjacency lookup
+            edge_to_face = {}
+            for local_f, (f_v0, f_v1, f_v2) in enumerate(faces):
+                global_f = face_offset + local_f
+                face_edges = [
+                    (min(f_v0, f_v1), max(f_v0, f_v1)),
+                    (min(f_v1, f_v2), max(f_v1, f_v2)),
+                    (min(f_v2, f_v0), max(f_v2, f_v0)),
+                ]
+                for local_e, edge in enumerate(face_edges):
+                    if edge in edge_to_face:
+                        neighbor_f, neighbor_e = edge_to_face[edge]
+                        adjacency[global_f, local_e] = neighbor_f
+                        adjacency[neighbor_f, neighbor_e] = global_f
+                    else:
+                        edge_to_face[edge] = (global_f, local_e)
+                        
             face_offset += face_count
             
-        return adjacency, boundary_normals.detach()
+        return (
+            torch.from_numpy(adjacency).to(device),
+            torch.from_numpy(boundary_normals).to(device),
+        )
 
     def build_bvh(self):
         from .bvh import BVHTree

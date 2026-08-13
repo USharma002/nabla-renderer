@@ -86,7 +86,8 @@ class PRBPathTracer:
 
 
                 Lo = Le + torch.where(si.is_valid(), L * relative_grad(f_s), 0.0)
-                (scale.detach() * Lo).sum().backward()
+                if Lo.requires_grad:
+                    (scale.detach() * Lo).sum().backward()
 
                 # advance (fully detached)
                 with torch.no_grad():
