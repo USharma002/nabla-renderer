@@ -10,11 +10,7 @@
 A differentiable, physically-based renderer built in PyTorch. Nabla (∇) computes gradients of rendered images with respect to scene parameters (geometry, materials, textures), so shapes, BSDFs, and textures can be optimized directly from image-space losses.
 
 <div align="center">
-
-| Base Render | Gradient Map |
-| :---: | :---: |
-| <img src="assets/teapot/teapot_base.png" width="100%"> | <img src="assets/teapot/teapot_fd_grad_x_shift_h_0.01.png" width="100%"> |
-
+  <img src="assets/teapot/teapot_main_split.png" width="80%">
 </div>
 
 ## Table of Contents
