@@ -16,7 +16,7 @@ A differentiable, physically-based renderer built in PyTorch. Nabla (∇) comput
 ## Table of Contents
 - [Project Goals](#project-goals)
 - [Features](#features)
-- [Gradient Validation](#gradient-validation)
+- [Gradient Visualizations](#gradient-visualizations)
 - [Inverse Rendering](#inverse-rendering)
 - [Benchmarks & Performance](#benchmarks--performance)
 - [Architecture](#architecture)
@@ -47,14 +47,15 @@ A differentiable, physically-based renderer built in PyTorch. Nabla (∇) comput
 
 - **Differentiable SDF rendering** (Vicini et al. 2022): implicit surfaces via sphere tracing, enabling topology changes during optimization.
 
-## Gradient Validation
+## Gradient Visualizations
 
-### Teapot: Boundary & Discontinuity Estimators
+### Silhouette & Boundary Estimators
+Comparison of boundary-aware estimators against the finite-difference reference at primary visibility edges:
 
 <table>
   <tr>
     <th width="25%">Base Render</th>
-    <th width="25%">Finite Difference<br>(Baseline)</th>
+    <th width="25%">Finite Difference<br>(Reference)</th>
     <th width="25%">Consistent / Biased Warp<br>(Bangaru et al. 2020)<br>[Primary Silhouettes]</th>
     <th width="25%">Reparameterization<br>(Loubet et al. 2019)<br>[No Control Variates]</th>
   </tr>
@@ -66,47 +67,18 @@ A differentiable, physically-based renderer built in PyTorch. Nabla (∇) comput
   </tr>
 </table>
 
-### Cornell Box Bunny: Translation Gradients
+### Scene Parameter Gradient Maps
+High-quality gradient maps generated via finite differences with Common Random Numbers (CRN) across geometric translations, materials, and roughness:
 
-| Base Render | Perturbed Render | Gradient Heatmap |
-| :---: | :---: | :---: |
-| <img src="assets/cbox_bunny/cbox_bunny_base.png" width="100%"> | <img src="assets/cbox_bunny/cbox_bunny_pert_x_shift_h_0.01.png" width="100%"> | <img src="assets/cbox_bunny/cbox_bunny_fd_grad_x_shift_h_0.01.png" width="100%"> |
-
-### Cornell Box Bunny: Albedo Gradients
-
-| Base Render | Perturbed Render | Gradient Heatmap |
-| :---: | :---: | :---: |
-| <img src="assets/cbox_bunny/cbox_bunny_base.png" width="100%"> | <img src="assets/cbox_bunny/cbox_bunny_pert_albedo_red_h_0.1.png" width="100%"> | <img src="assets/cbox_bunny/cbox_bunny_fd_grad_albedo_red_h_0.1.png" width="100%"> |
-
-### Box Cubes: Translation Gradients
-
-| Base Render | Perturbed Render | Gradient Heatmap |
-| :---: | :---: | :---: |
-| <img src="assets/box_cubes/box_cubes_base.png" width="100%"> | <img src="assets/box_cubes/box_cubes_pert_x_shift_h_0.01.png" width="100%"> | <img src="assets/box_cubes/box_cubes_fd_grad_x_shift_h_0.01.png" width="100%"> |
-
-### Box Cubes: Floor Roughness Gradients
-
-| Base Render | Perturbed Render | Gradient Heatmap |
-| :---: | :---: | :---: |
-| <img src="assets/box_cubes/box_cubes_base.png" width="100%"> | <img src="assets/box_cubes/box_cubes_pert_h_0.1.png" width="100%"> | <img src="assets/box_cubes/box_cubes_fd_grad_h_0.1.png" width="100%"> |
-
-### Shadow Glossy: Translation Gradients
-
-| Base Render | Perturbed Render | Gradient Heatmap |
-| :---: | :---: | :---: |
-| <img src="assets/shadow_glossy/shadow_glossy_base.png" width="100%"> | <img src="assets/shadow_glossy/shadow_glossy_pert_mesh_1_x_shift_h_0.01.png" width="100%"> | <img src="assets/shadow_glossy/shadow_glossy_fd_grad_mesh_1_x_shift_h_0.01.png" width="100%"> |
-
-### Teapot: Translation Gradients
-
-| Base Render | Perturbed Render | Gradient Heatmap |
-| :---: | :---: | :---: |
-| <img src="assets/teapot/teapot_base.png" width="100%"> | <img src="assets/teapot/teapot_pert_x_shift_h_0.01.png" width="100%"> | <img src="assets/teapot/teapot_fd_grad_x_shift_h_0.01.png" width="100%"> |
-
-### Teapot: Roughness Gradients
-
-| Base Render | Perturbed Render | Gradient Heatmap |
-| :---: | :---: | :---: |
-| <img src="assets/teapot/teapot_base.png" width="100%"> | <img src="assets/teapot/teapot_pert_roughness_h_0.1.png" width="100%"> | <img src="assets/teapot/teapot_fd_grad_roughness_h_0.1.png" width="100%"> |
+| Scene & Parameter | Base Render | Perturbed Render | Gradient Heatmap |
+| :--- | :---: | :---: | :---: |
+| **CBox Bunny**<br>*(Translation: $h=0.01$)* | <img src="assets/cbox_bunny/cbox_bunny_base.png" width="100%"> | <img src="assets/cbox_bunny/cbox_bunny_pert_x_shift_h_0.01.png" width="100%"> | <img src="assets/cbox_bunny/cbox_bunny_fd_grad_x_shift_h_0.01.png" width="100%"> |
+| **CBox Bunny**<br>*(Albedo: $h=0.1$)* | <img src="assets/cbox_bunny/cbox_bunny_base.png" width="100%"> | <img src="assets/cbox_bunny/cbox_bunny_pert_albedo_red_h_0.1.png" width="100%"> | <img src="assets/cbox_bunny/cbox_bunny_fd_grad_albedo_red_h_0.1.png" width="100%"> |
+| **Box Cubes**<br>*(Translation: $h=0.01$)* | <img src="assets/box_cubes/box_cubes_base.png" width="100%"> | <img src="assets/box_cubes/box_cubes_pert_x_shift_h_0.01.png" width="100%"> | <img src="assets/box_cubes/box_cubes_fd_grad_x_shift_h_0.01.png" width="100%"> |
+| **Box Cubes**<br>*(Floor Roughness: $h=0.1$)* | <img src="assets/box_cubes/box_cubes_base.png" width="100%"> | <img src="assets/box_cubes/box_cubes_pert_h_0.1.png" width="100%"> | <img src="assets/box_cubes/box_cubes_fd_grad_h_0.1.png" width="100%"> |
+| **Shadow Glossy**<br>*(Translation: $h=0.01$)* | <img src="assets/shadow_glossy/shadow_glossy_base.png" width="100%"> | <img src="assets/shadow_glossy/shadow_glossy_pert_mesh_1_x_shift_h_0.01.png" width="100%"> | <img src="assets/shadow_glossy/shadow_glossy_fd_grad_mesh_1_x_shift_h_0.01.png" width="100%"> |
+| **Teapot**<br>*(Translation: $h=0.01$)* | <img src="assets/teapot/teapot_base.png" width="100%"> | <img src="assets/teapot/teapot_pert_x_shift_h_0.01.png" width="100%"> | <img src="assets/teapot/teapot_fd_grad_x_shift_h_0.01.png" width="100%"> |
+| **Teapot**<br>*(Roughness: $h=0.1$)* | <img src="assets/teapot/teapot_base.png" width="100%"> | <img src="assets/teapot/teapot_pert_roughness_h_0.1.png" width="100%"> | <img src="assets/teapot/teapot_fd_grad_roughness_h_0.1.png" width="100%"> |
 
 ## Inverse Rendering
 
