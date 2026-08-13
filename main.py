@@ -1,26 +1,21 @@
-import os
 import torch
-import matplotlib.pyplot as plt
-from PIL import Image
-
 from diff_render import load_scene_from_xml, PathTracer
 
-# Determine device and scene file path
-device = 'cuda' if torch.cuda.is_available() else 'cpu'
-scene_path = os.path.join(os.path.dirname(__file__), "scenes", "cbox", "cbox.xml")
-if not os.path.exists(scene_path):
-    scene_path = os.path.join(os.path.dirname(__file__), "scenes", "cbox", "cbox.xml")
+# Load scene and perspective camera
+scene, camera, info = load_scene_from_xml("scenes/teapot/teapot.xml", device="cuda", override_res=256)
 
-# Load scene & camera
-scene, cam, _ = load_scene_from_xml(scene_path, device=device)
+# Enable gradients for scene parameters (e.g. albedo, roughness, geometry)
+mesh = scene.get_mesh("teapot")
+teapot_albedo = mesh.albedo.detach().clone().requires_grad_(True)
+mesh.albedo = teapot_albedo
 
-# Initialize PathTracer
-integrator = PathTracer(max_depth=4, num_samples=512)
+# Initialize path tracer and define target image
+integrator = PathTracer(max_depth=5, num_samples=128)
+target_img = torch.zeros((256, 256, 3), device="cuda")
 
-# Render image
-print("Rendering image...")
-with torch.no_grad():
-    img = integrator.sample(scene, cam)
+# Render image & propagate gradients back to scene parameters
+rendered_img = integrator.sample(scene, camera)
+loss = ((rendered_img - target_img) ** 2).mean()
+loss.backward()
 
-img_np = (img.cpu().numpy().clip(0, 1) ** (1 / 2.2) * 255).astype("uint8")
-Image.fromarray(img_np).save("test_output.png")
+print("Albedo gradient:", teapot_albedo.grad.shape)

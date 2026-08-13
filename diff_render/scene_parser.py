@@ -107,7 +107,7 @@ class XMLSceneParser:
             for child in elem:
                 if child.attrib.get('name') in ['int_ior', 'ext_ior', 'ior']:
                     ior = float(child.attrib.get('value', 1.5))
-            bsdf_obj = DielectricBSDF(ior=ior, device=self.device)
+            bsdf_obj = DielectricBSDF(albedo=[1.0, 1.0, 1.0], ior=ior, device=self.device)
         elif bsdf_type in ['metallic', 'metal', 'roughconductor']:
             albedo = self.parse_color(elem, [0.85, 0.85, 0.9])
             roughness = 0.08

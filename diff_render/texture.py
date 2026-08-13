@@ -14,6 +14,7 @@ def sample_textures(hit_uv, tex_idx, textures, base_color):
 
         # Sample the texture using grid sampling
         grid = (hit_uv[mask] * 2 - 1).view(1, 1, -1, 2)
+        grid[..., 1] *= -1  # Flip V to match standard UV mapping
         texture = texture.permute(2, 0, 1).unsqueeze(0)
 
         color = F.grid_sample(texture, grid, mode="bilinear",
@@ -29,6 +30,7 @@ def sample_normal_maps(
         normal_maps: list[torch.Tensor],
         base_normal: torch.Tensor,
         hit_T: torch.Tensor,
+        hit_B: torch.Tensor,
     ) -> torch.Tensor:
     
     """Sample normal maps and transform them from tangent to world space."""
@@ -41,6 +43,7 @@ def sample_normal_maps(
 
         # Sample the normal map using grid sampling
         grid = (hit_uv[mask] * 2 - 1).view(1, 1, -1, 2)
+        grid[..., 1] *= -1  # Flip V to match standard UV mapping
         normal_map = normal_map.permute(2, 0, 1).unsqueeze(0)
 
         n = F.grid_sample(normal_map, grid, mode="bilinear",
@@ -50,8 +53,11 @@ def sample_normal_maps(
         # Transform the sampled normals from tangent space to world space
         N = base_normal[mask]
         T = hit_T[mask]
+        B = hit_B[mask]
+        
+        # Orthogonalize T and B with respect to N (Gram-Schmidt)
         T = normalize(T - N * (T * N).sum(-1, keepdim=True))
-        B = normalize(torch.linalg.cross(N, T, dim=-1))
+        B = normalize(B - N * (B * N).sum(-1, keepdim=True) - T * (B * T).sum(-1, keepdim=True))
 
         base_normal[mask] = normalize(T * n[..., 0:1] + B * n[..., 1:2] + N * n[..., 2:3])
 

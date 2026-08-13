@@ -1,9 +1,11 @@
 # Nabla Renderer
 
 [![Blog Post](https://img.shields.io/badge/📖_Blog_Post-Intro_to_Differentiable_Rendering-blue?style=for-the-badge)](https://usharma002.github.io/posts/intro-to-differentiable-rendering/)
+![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg?style=for-the-badge)
+![PyTorch](https://img.shields.io/badge/PyTorch-%23EE4C2C.svg?style=for-the-badge&logo=PyTorch&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)
 
 *This repository is the official implementation of the tutorial and blog post: [Introduction to Differentiable Rendering](https://usharma002.github.io/posts/intro-to-differentiable-rendering/).*
-
 
 A differentiable, physically-based renderer built in PyTorch. Nabla (∇) computes gradients of rendered images with respect to scene parameters (geometry, materials, textures), so shapes, BSDFs, and textures can be optimized directly from image-space losses.
 
@@ -14,6 +16,17 @@ A differentiable, physically-based renderer built in PyTorch. Nabla (∇) comput
 | <img src="assets/teapot/teapot_base.png" width="100%"> | <img src="assets/teapot/teapot_fd_grad_x_shift_h_0.01.png" width="100%"> |
 
 </div>
+
+## Table of Contents
+- [Project Goals](#project-goals)
+- [Features](#features)
+- [Gradient Validation](#gradient-validation)
+- [Inverse Rendering](#inverse-rendering)
+- [Benchmarks & Performance](#benchmarks--performance)
+- [Architecture](#architecture)
+- [Getting Started](#getting-started)
+- [References](#references)
+- [License](#license)
 
 ## Project Goals
 
@@ -37,17 +50,25 @@ A differentiable, physically-based renderer built in PyTorch. Nabla (∇) comput
 ### Planned Features
 
 - **Differentiable SDF rendering** (Vicini et al. 2022): implicit surfaces via sphere tracing, enabling topology changes during optimization.
-- **Low-variance biased SDF rendering** (Wang et al. 2024): trading a small amount of bias for a large reduction in variance and implementation complexity.
-- **Projective silhouette sampling** (Zhang et al. 2023): projecting primal path segments onto nearby silhouette edges to cut boundary-term variance.
-- **Many-Worlds inverse rendering** (Zhang et al. 2025): superposed surface hypotheses for optimization robustness from empty/occluded starting scenes.
 
 ## Gradient Validation
 
 ### Teapot: Boundary & Discontinuity Estimators
 
-| Base Render | Finite Difference (Baseline) | Consistent / Biased Warp (Bangaru et al. 2020) [Primary Silhouettes] | Reparameterization (Loubet et al. 2019) [No Control Variates] |
-| :---: | :---: | :---: | :---: |
-| <img src="assets/teapot/boundary/primal.png" width="100%"> | <img src="assets/teapot/boundary/fd_grad_coolwarm.png" width="100%"> | <img src="assets/teapot/boundary/warp_jvp_coolwarm.png" width="100%"> | <img src="assets/teapot/boundary/reparam_jvp_coolwarm.png" width="100%"> |
+<table>
+  <tr>
+    <th width="25%">Base Render</th>
+    <th width="25%">Finite Difference<br>(Baseline)</th>
+    <th width="25%">Consistent / Biased Warp<br>(Bangaru et al. 2020)<br>[Primary Silhouettes]</th>
+    <th width="25%">Reparameterization<br>(Loubet et al. 2019)<br>[No Control Variates]</th>
+  </tr>
+  <tr>
+    <td><img src="assets/teapot/boundary/primal.png" width="100%"></td>
+    <td><img src="assets/teapot/boundary/fd_grad_coolwarm.png" width="100%"></td>
+    <td><img src="assets/teapot/boundary/warp_jvp_coolwarm.png" width="100%"></td>
+    <td><img src="assets/teapot/boundary/reparam_jvp_coolwarm.png" width="100%"></td>
+  </tr>
+</table>
 
 ### Cornell Box Bunny: Translation Gradients
 
@@ -158,12 +179,30 @@ scenes/                  # XML scene descriptions + assets
 
 ## Getting Started
 
+### Installation
+
+1. **Clone the repository:**
+   ```bash
+   git clone https://github.com/usharma002/nabla-renderer.git
+   cd nabla-renderer
+   ```
+2. **Install PyTorch (Recommended):**
+   Before installing the rest of the requirements, it is highly recommended to install the PyTorch version that matches your local CUDA installation to ensure GPU support works correctly. See the [official PyTorch installation guide](https://pytorch.org/get-started/locally/).
+3. **Install dependencies:**
+   ```bash
+   pip install -r requirements.txt
+   ```
+   *Dependencies include: Python 3.11+, PyTorch, NumPy, `trimesh`, Pillow, Pandas, Matplotlib, ImageIO.*  
+   *(Optional) `cupy` enables the CUDA BVH traversal kernel, falling back to pure PyTorch otherwise.*
+
+### Usage Example
+
 ```python
 import torch
 from diff_render import load_scene_from_xml, PathTracer
 
 # Load scene and perspective camera
-scene, camera, info = load_scene_from_xml("scenes/teapot/teapot.xml", device="cuda", override_res=512)
+scene, camera, info = load_scene_from_xml("scenes/teapot/teapot.xml", device="cuda", override_res=256)
 
 # Enable gradients for scene parameters (e.g. albedo, roughness, geometry)
 mesh = scene.get_mesh("teapot")
@@ -172,7 +211,7 @@ mesh.albedo = teapot_albedo
 
 # Initialize path tracer and define target image
 integrator = PathTracer(max_depth=5, num_samples=128)
-target_img = torch.zeros((512, 512, 3), device="cuda")
+target_img = torch.zeros((256, 256, 3), device="cuda")
 
 # Render image & propagate gradients back to scene parameters
 rendered_img = integrator.sample(scene, camera)
@@ -182,17 +221,12 @@ loss.backward()
 print("Albedo gradient:", teapot_albedo.grad.shape)
 ```
 
-### Requirements
-
-Install dependencies via `pip install -r requirements.txt`:
-
-- Python 3.11+, PyTorch, NumPy, `trimesh`, Pillow, Pandas, Matplotlib, ImageIO
-- `cupy` *(optional; enables CUDA BVH traversal kernel, falls back to pure PyTorch otherwise)*
-
 ## References
 
 - [Mitsuba Renderer Documentation](https://www.mitsuba-renderer.org/)
 
 ## License
 
-This project is created for educational purposes.
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+*Note: This project was primarily created for educational purposes alongside the associated blog post.*
