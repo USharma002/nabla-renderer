@@ -122,48 +122,91 @@ class DiffuseBSDF(BSDF):
 
 
 class MetallicBSDF(BSDF):
+    """Cook-Torrance microfacet specular BRDF with GGX distribution and Smith masking-shadowing."""
+
     def __init__(self, albedo: torch.Tensor, roughness: torch.Tensor, device=None):
         self.albedo = albedo
         self.roughness = roughness
         self.device = device
 
+    def _alpha2(self, wo: torch.Tensor) -> torch.Tensor:
+        alpha = torch.clamp(self.roughness ** 2, min=1e-4, max=1.0)
+        while alpha.ndim < wo.ndim:
+            alpha = alpha.unsqueeze(-1)
+        return alpha ** 2
+
     def sample(self, wo: torch.Tensor, rand_uv: torch.Tensor = None):
         if rand_uv is None:
             rand_uv = torch.rand_like(wo[..., :2])
 
-        alpha = torch.clamp(2.0 / (self.roughness ** 2 + 1e-4) - 2.0, min=1.0)
-
-        # Sample the microfacet normal using the GGX distribution
-        while alpha.ndim < rand_uv.ndim:
-            alpha = alpha.unsqueeze(-1)
+        alpha2 = self._alpha2(wo)
 
         u1 = rand_uv[..., 0:1].clamp(1e-5, 1.0 - 1e-5)
         u2 = rand_uv[..., 1:2]
 
-        cos_theta = u1 ** (1.0 / (alpha + 1.0))
-        sin_theta = torch.sqrt(torch.clamp(1.0 - cos_theta ** 2, min=0.0))
-        phi = 2.0 * math.pi * u2
+        # Sample microfacet normal h from GGX distribution
+        cos_theta_h = torch.sqrt((1.0 - u1) / (u1 * (alpha2 - 1.0) + 1.0)).clamp(0.0, 1.0)
+        sin_theta_h = torch.sqrt(torch.clamp(1.0 - cos_theta_h ** 2, min=0.0))
+        phi_h = 2.0 * math.pi * u2
 
-        # Sample the local direction in the hemisphere using spherical coordinates
-        local_dir = torch.cat((sin_theta * torch.cos(phi), sin_theta * torch.sin(phi), cos_theta), dim=-1)
+        h = torch.cat((sin_theta_h * torch.cos(phi_h), sin_theta_h * torch.sin(phi_h), cos_theta_h), dim=-1)
 
-        reflect = torch.stack((-wo[..., 0], -wo[..., 1], wo[..., 2]), dim=-1)
-        wi = normalize(Frame(reflect).to_world(local_dir))
-        wi = torch.where(wi[..., 2:3] < 0, reflect, wi)
+        # Reflect outgoing direction wo across microfacet normal h
+        cos_d = (wo * h).sum(dim=-1, keepdim=True).clamp(min=0.0)
+        wi = normalize(2.0 * cos_d * h - wo)
 
         return wi, self.eval(wo, wi), self.pdf(wo, wi)
 
-    def pdf(self, wo: torch.Tensor, wi: torch.Tensor):
-        alpha = torch.clamp(2.0 / (self.roughness ** 2 + 1e-4) - 2.0, min=1.0)
-        while alpha.ndim < wi.ndim:
-            alpha = alpha.unsqueeze(-1)
-
-        reflect = torch.stack((-wo[..., 0], -wo[..., 1], wo[..., 2]), dim=-1)
-        cos_alpha = (reflect * wi).sum(-1, keepdim=True).clamp(min=0.0)
-        return (alpha + 1.0) / (2.0 * math.pi) * cos_alpha ** alpha
-
     def eval(self, wo: torch.Tensor, wi: torch.Tensor):
-        return self.albedo * self.pdf(wo, wi)
+        alpha2 = self._alpha2(wo)
+
+        cos_o = wo[..., 2:3]
+        cos_i = wi[..., 2:3]
+
+        h = normalize(wo + wi)
+        cos_h = h[..., 2:3].clamp(min=0.0)
+        cos_d = (wo * h).sum(dim=-1, keepdim=True).clamp(min=0.0)
+
+        # GGX (Trowbridge-Reitz) Normal Distribution Function D(h)
+        denom_d = math.pi * (cos_h ** 2 * (alpha2 - 1.0) + 1.0) ** 2
+        D = alpha2 / denom_d.clamp_min(1e-8)
+
+        # Schlick Fresnel approximation for conductor
+        albedo = self.albedo
+        while albedo.ndim < wo.ndim:
+            albedo = albedo.unsqueeze(-2)
+        F = albedo + (1.0 - albedo) * (1.0 - cos_d) ** 5
+
+        # Height-correlated Smith masking-shadowing G2
+        safe_cos_o = cos_o.clamp_min(0.0)
+        safe_cos_i = cos_i.clamp_min(0.0)
+        vis = 0.5 / (
+            safe_cos_i * torch.sqrt(alpha2 + (1.0 - alpha2) * safe_cos_o ** 2)
+            + safe_cos_o * torch.sqrt(alpha2 + (1.0 - alpha2) * safe_cos_i ** 2)
+        ).clamp_min(1e-8)
+
+        f_cos = D * F * (vis * safe_cos_i)
+
+        valid = (cos_o > 1e-5) & (cos_i > 1e-5) & (cos_d > 1e-5) & (cos_h > 1e-5)
+        return torch.where(valid, f_cos, torch.zeros_like(f_cos))
+
+    def pdf(self, wo: torch.Tensor, wi: torch.Tensor):
+        alpha2 = self._alpha2(wo)
+
+        cos_o = wo[..., 2:3]
+        cos_i = wi[..., 2:3]
+
+        h = normalize(wo + wi)
+        cos_h = h[..., 2:3].clamp(min=0.0)
+        cos_d = (wo * h).sum(dim=-1, keepdim=True).clamp(min=0.0)
+
+        denom_d = math.pi * (cos_h ** 2 * (alpha2 - 1.0) + 1.0) ** 2
+        D = alpha2 / denom_d.clamp_min(1e-8)
+
+        pdf_val = (D * cos_h) / (4.0 * cos_d.clamp_min(1e-8))
+
+        valid = (cos_o > 1e-5) & (cos_i > 1e-5) & (cos_d > 1e-5) & (cos_h > 1e-5)
+        return torch.where(valid, pdf_val, torch.zeros_like(pdf_val))
 
 
 class MirrorBSDF(BSDF):
@@ -271,7 +314,7 @@ class CompositeBSDF:
     def is_dirac(self) -> torch.Tensor:
         """Returns True for purely specular Dirac BSDFs (Dielectric and Mirror)."""
         # CompositeBSDF currently supports Dielectric as its only Dirac delta BSDF.
-        return self.bsdf_type == BSDFType.DIELECTRIC
+        return (self.bsdf_type == BSDFType.DIELECTRIC).unsqueeze(-1)
         
     def _frames(self, wo: torch.Tensor, normal: torch.Tensor):
         normal = normalize(normal)

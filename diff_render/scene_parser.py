@@ -60,12 +60,37 @@ class XMLSceneParser:
                     t = [float(child.attrib.get('x', 0)), float(child.attrib.get('y', 0)), float(child.attrib.get('z', 0))]
                 trans_m = np.eye(4, dtype=np.float32)
                 trans_m[:3, 3] = t
-                M = trans_m @ M
             elif tag == 'rotate':
                 axis = [float(child.attrib.get('x', 0)), float(child.attrib.get('y', 0)), float(child.attrib.get('z', 0))]
                 angle_deg = float(child.attrib.get('angle', 0))
                 rot_m = trimesh.transformations.rotation_matrix(np.radians(angle_deg), axis).astype(np.float32)
                 M = rot_m @ M
+            elif tag == 'lookat':
+                origin = self.parse_vector(child.attrib.get('origin'), [0, 0, 0])
+                target = self.parse_vector(child.attrib.get('target'), [0, 0, 0])
+                up = self.parse_vector(child.attrib.get('up'), [0, 1, 0])
+                
+                pos = np.array(origin, dtype=np.float32)
+                tgt = np.array(target, dtype=np.float32)
+                u = np.array(up, dtype=np.float32)
+                
+                forward = tgt - pos
+                f_norm = np.linalg.norm(forward)
+                forward = forward / (f_norm + 1e-8)
+                
+                right = np.cross(forward, u)
+                r_norm = np.linalg.norm(right)
+                right = right / (r_norm + 1e-8)
+                
+                cam_up = np.cross(right, forward)
+                cam_up = cam_up / (np.linalg.norm(cam_up) + 1e-8)
+                
+                lookat_m = np.eye(4, dtype=np.float32)
+                lookat_m[:3, 0] = right
+                lookat_m[:3, 1] = cam_up
+                lookat_m[:3, 2] = forward
+                lookat_m[:3, 3] = pos
+                M = lookat_m @ M
         return M
 
     def parse_bsdf(self, elem):
@@ -100,7 +125,7 @@ class XMLSceneParser:
 
         if bsdf_type in ['diffuse', 'lambertian']:
             bsdf_obj = DiffuseBSDF(albedo=self.parse_color(elem, [0.8, 0.8, 0.8]), device=self.device)
-        elif bsdf_type in ['mirror', 'conductor', 'smoothconductor']:
+        elif bsdf_type in ['mirror', 'smoothconductor']:
             bsdf_obj = MirrorBSDF(albedo=self.parse_color(elem, [1.0, 1.0, 1.0]), device=self.device)
         elif bsdf_type in ['dielectric', 'glass', 'roughdielectric']:
             ior = 1.5
@@ -108,11 +133,11 @@ class XMLSceneParser:
                 if child.attrib.get('name') in ['int_ior', 'ext_ior', 'ior']:
                     ior = float(child.attrib.get('value', 1.5))
             bsdf_obj = DielectricBSDF(albedo=[1.0, 1.0, 1.0], ior=ior, device=self.device)
-        elif bsdf_type in ['metallic', 'metal', 'roughconductor']:
+        elif bsdf_type in ['metallic', 'metal', 'roughconductor', 'conductor', 'roughplastic', 'plastic']:
             albedo = self.parse_color(elem, [0.85, 0.85, 0.9])
             roughness = 0.08
             for child in elem:
-                if child.attrib.get('name') == 'roughness':
+                if child.attrib.get('name') in ['roughness', 'alpha']:
                     roughness = float(child.attrib.get('value', 0.08))
             bsdf_obj = MetallicBSDF(albedo=albedo, roughness=roughness, device=self.device)
         else:

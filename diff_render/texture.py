@@ -19,7 +19,8 @@ def sample_textures(hit_uv, tex_idx, textures, base_color):
 
         color = F.grid_sample(texture, grid, mode="bilinear",
                               padding_mode="reflection", align_corners=False)
-        base_color[mask] = color.squeeze(0).squeeze(1).T
+        sampled_color = color.squeeze(0).squeeze(1).T
+        base_color = torch.where(mask.unsqueeze(-1), sampled_color, base_color)
 
     return base_color
 
@@ -59,6 +60,7 @@ def sample_normal_maps(
         T = normalize(T - N * (T * N).sum(-1, keepdim=True))
         B = normalize(B - N * (B * N).sum(-1, keepdim=True) - T * (B * T).sum(-1, keepdim=True))
 
-        base_normal[mask] = normalize(T * n[..., 0:1] + B * n[..., 1:2] + N * n[..., 2:3])
+        sampled_normal = normalize(T * n[..., 0:1] + B * n[..., 1:2] + N * n[..., 2:3])
+        base_normal = torch.where(mask.unsqueeze(-1), sampled_normal, base_normal)
 
     return base_normal

@@ -71,6 +71,10 @@ class Mesh:
         self._edge_adjacency = None
         self._boundary_vertex_normals = None
 
+    def invalidate_topology(self):
+        self._edge_adjacency = None
+        self._boundary_vertex_normals = None
+
     def _build_topology(self, vertices):
         device = vertices.device
         N = vertices.shape[0]

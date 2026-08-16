@@ -23,7 +23,9 @@ def L_i(scene: Scene, x, wi, max_depth):
 
             # Update ray for next bounce
             ray = si.spawn_ray(bsdf_wi)
-            β = torch.where(si.is_valid(), β * bsdf_value / bsdf_pdf, 0.0)
+            safe_pdf = torch.clamp(bsdf_pdf, min=1e-8)
+            valid_bounce = si.is_valid() & (bsdf_pdf > 1e-8)
+            β = torch.where(valid_bounce, β * bsdf_value / safe_pdf, 0.0)
         return L
 
 # This only implements the unbiased version, which is O(D^2)
@@ -70,6 +72,7 @@ class RBPathTracer:
 
             # Detached copies of the sampled direction and PDF are used to compute the adjoint contribution
             β = si.bsdf.eval(wo, si.n, wi.detach())
+            β = torch.where(si.bsdf.is_dirac, bsdf_value, β)
             ray = si.spawn_ray(wi.detach())
 
             # Compute the incoming radiance at the next bounce without building an autograd graph
@@ -84,7 +87,9 @@ class RBPathTracer:
                 (β * adjoint.detach()).sum().backward()
 
             with torch.no_grad():
-                weight = torch.where(si.is_valid(), weight * bsdf_value / bsdf_pdf, 0.0)
+                safe_pdf = torch.clamp(bsdf_pdf, min=1e-8)
+                valid_bounce = si.is_valid() & (bsdf_pdf > 1e-8)
+                weight = torch.where(valid_bounce, weight * bsdf_value / safe_pdf, 0.0)
                 ray = si.spawn_ray(wi)
 
     def radiative_backprop(self, scene: Scene, camera: Camera, dL):

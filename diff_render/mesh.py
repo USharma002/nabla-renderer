@@ -35,7 +35,9 @@ class MeshProxy:
             setattr(geo, name, value)
 
             if name in {"v0", "v1", "v2"}:
-                self._scene._mesh.build_bvh()
+                if self._scene._mesh is not None:
+                    self._scene._mesh.invalidate_topology()
+                    self._scene._mesh.build_bvh()
             return
 
         if name in self.MAT_ATTRS:
@@ -44,7 +46,14 @@ class MeshProxy:
             else:
                 dtype = torch.float32
 
-            setattr(mat, name, torch.as_tensor(value, dtype=dtype, device=mat.albedo.device))
+            tensor_val = torch.as_tensor(value, dtype=dtype, device=mat.albedo.device)
+            target_tensor = getattr(mat, name)
+            if target_tensor.ndim == 2 and tensor_val.ndim == 1:
+                tensor_val = tensor_val.unsqueeze(0).expand_as(target_tensor).contiguous()
+            elif target_tensor.ndim == 1 and tensor_val.ndim == 0:
+                tensor_val = tensor_val.expand_as(target_tensor).contiguous()
+
+            setattr(mat, name, tensor_val)
             return
 
         object.__setattr__(self, name, value)
@@ -57,7 +66,9 @@ class MeshProxy:
         geo.v1 = geo.v1 + offset
         geo.v2 = geo.v2 + offset
 
-        self._scene._mesh.build_bvh()
+        if self._scene._mesh is not None:
+            self._scene._mesh.invalidate_topology()
+            self._scene._mesh.build_bvh()
 
     def apply_transform(self, matrix):
         geo, _, _ = self._part
@@ -74,4 +85,9 @@ class MeshProxy:
         geo.n1 = normalize(geo.n1 @ normal_matrix.T)
         geo.n2 = normalize(geo.n2 @ normal_matrix.T)
 
-        self._scene._mesh.build_bvh()
+        geo.tan = normalize(geo.tan @ R.T)
+        geo.bitan = normalize(geo.bitan @ R.T)
+
+        if self._scene._mesh is not None:
+            self._scene._mesh.invalidate_topology()
+            self._scene._mesh.build_bvh()

@@ -1,5 +1,3 @@
-from .frame import Frame
-
 import torch
 from .ray import Ray
 
@@ -15,9 +13,7 @@ class SurfaceInteraction:
         self.t = t                  # distance along the ray to the intersection point
         self.n = n                  # surface normal at the intersection point                    
         self.p = p                  # intersection point in world coordinates
-        self.bsdf = bsdf            # bsdf of t
-        self.sh_frame = Frame(n)    # shading frame based on the surface normal
-
+        self.bsdf = bsdf            # bsdf of the surface
         self.uv = uv
         self.geometric_n = geometric_normal if geometric_normal is not None else n
 

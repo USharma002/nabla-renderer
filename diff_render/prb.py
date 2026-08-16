@@ -83,7 +83,7 @@ class PRBPathTracer:
                 # differentiable f_s re-evaluation
                 wo = -ray.dirs
                 f_s = si.bsdf.eval(wo.detach(), si.n, wi.detach())
-
+                f_s = torch.where(si.bsdf.is_dirac, bsdf_value, f_s)
 
                 Lo = Le + torch.where(si.is_valid(), L * relative_grad(f_s), 0.0)
                 if Lo.requires_grad:

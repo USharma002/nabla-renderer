@@ -30,7 +30,8 @@ def differentiable_rotation(w_a: torch.Tensor, w_b: torch.Tensor) -> torch.Tenso
     eye = torch.eye(3, device=w_a.device, dtype=w_a.dtype)
 
     # R = α I + [β]_x + β β^T / (1 + α)
-    R = α.unsqueeze(-1) * eye + skew + β_outer / (1.0 + α.unsqueeze(-1))
+    denom = (1.0 + α.unsqueeze(-1)).clamp_min(1e-7)
+    R = α.unsqueeze(-1) * eye + skew + β_outer / denom
     return R
 
 
@@ -244,14 +245,12 @@ class ReparamPathTracer(PathTracer):
 
             # For Dirac BSDFs, eval() is 0.0 and reparameterization is invalid.
             # We must use the exact (live) reflected/refracted direction and weight.
-            is_dirac = si.bsdf.is_dirac.unsqueeze(-1)
-
             live_wi, live_f_s, live_pdf = si.bsdf.sample(wo, si.n, rand_uv=rand_uv)
             
-            wi = torch.where(is_dirac, live_wi, wi)
-            f_s = torch.where(is_dirac, live_f_s, f_s)
-            bsdf_pdf = torch.where(is_dirac, live_pdf, bsdf_pdf)
-            kernel_weight = torch.where(is_dirac, torch.ones_like(kernel_weight), kernel_weight)
+            wi = torch.where(si.bsdf.is_dirac, live_wi, wi)
+            f_s = torch.where(si.bsdf.is_dirac, live_f_s, f_s)
+            bsdf_pdf = torch.where(si.bsdf.is_dirac, live_pdf, bsdf_pdf)
+            kernel_weight = torch.where(si.bsdf.is_dirac, torch.ones_like(kernel_weight), kernel_weight)
 
             # Update the path throughput and spawn the next ray.
             β = torch.where(

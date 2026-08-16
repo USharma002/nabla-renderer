@@ -36,11 +36,6 @@ class Camera:
         self.aspect = self.width / self.height
         self.half_w = self.half_h * self.aspect
 
-        # Compute pixel area in world space (for solid angle calculations))
-
-        # [-1, 1] x [-1, 1] image plane at unit distance has area = 4.0 * aspect
-        self.pixel_area = 4.0 * self.aspect / (self.width * self.height)
-
         # Precompute ray origins for each pixel (for efficiency)
         self.origins = self.pos.view(1, 1, 3).expand(self.height, self.width, 3).contiguous()
         self.res = (self.width, self.height)
@@ -49,7 +44,7 @@ class Camera:
         if height is None and isinstance(width, (tuple, list)):
             width, height = width
 
-        # Update camera resolution and recompute pixel area and ray origins
+        # Update camera resolution and recompute ray origins
         self.width, self.height = int(width), int(height or width)
         self.look_at(self.pos, self.target)
 

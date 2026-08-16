@@ -217,6 +217,11 @@ def trace_warp_path(scene: Scene, camera: Camera, *, max_depth: int,
         warped_wi = normalize(bsdf_wi + warp)
         f_s = si.bsdf.eval(wo, si.n, warped_wi)
 
+        # For Dirac BSDFs, eval() is 0.0; use exact sample direction and live weight
+        warped_wi = torch.where(si.bsdf.is_dirac, bsdf_wi, warped_wi)
+        f_s = torch.where(si.bsdf.is_dirac, bsdf_value, f_s)
+        divergence = torch.where(si.bsdf.is_dirac, torch.zeros_like(divergence), divergence)
+
         # Update the path throughput and spawn the next ray.
         β = torch.where(
             si.is_valid() & (bsdf_pdf > 0.0),

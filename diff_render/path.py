@@ -33,7 +33,9 @@ class PathTracer:
 
                 # Update ray for next bounce
                 ray = si.spawn_ray(bsdf_wi)
-                β = torch.where(si.is_valid(), β * bsdf_value / bsdf_pdf, 0.0)
+                safe_pdf = torch.clamp(bsdf_pdf, min=1e-8)
+                valid_bounce = si.is_valid() & (bsdf_pdf > 1e-8)
+                β = torch.where(valid_bounce, β * bsdf_value / safe_pdf, 0.0)
 
             accum_L += L
 
