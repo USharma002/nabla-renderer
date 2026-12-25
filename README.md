@@ -1,14 +1,15 @@
-# Nabla Renderer
+# <img src="docs/images/nabla.svg" alt="" width="40" align="top"> Nabla Renderer
 
-[![Documentation](https://img.shields.io/badge/Documentation-3a7ca5?style=for-the-badge)](https://usharma002.github.io/nabla-renderer/)
-[![Blog Post](https://img.shields.io/badge/Blog_Post-blue?style=for-the-badge)](https://usharma002.github.io/posts/intro-to-differentiable-rendering/)
-![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg?style=for-the-badge)
-![License](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)
+[![Documentation](https://img.shields.io/badge/📖_Documentation-Nabla_Renderer-blue?style=for-the-badge)](https://usharma002.github.io/nabla-renderer/)
+[![Blog Post](https://img.shields.io/badge/📝_Blog_Post-Differentiable_Rendering-blue?style=for-the-badge)](https://usharma002.github.io/posts/intro-to-differentiable-rendering/)
+![Python 3.11+](https://img.shields.io/badge/Python-3.11+-%233776AB.svg?style=for-the-badge&logo=python&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-%23EE4C2C.svg?style=for-the-badge&logo=pytorch&logoColor=white)
+![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)
 
 Nabla (∇) is a small differentiable path tracer in PyTorch. It computes the gradient of an image with respect to the scene: materials, textures, normal maps, lights and vertex positions. Each method is one short file, written to be read alongside the blog post [Foundations of Physically Based Differentiable Rendering](https://usharma002.github.io/posts/intro-to-differentiable-rendering/).
 
 <div align="center">
-  <img src="docs/images/nabla_split.jpg" width="100%" alt="A metal nabla symbol, half render and half gradient image">
+  <img src="assets/teapot/teapot_main_split.png" width="80%" alt="A metal teapot, half render and half gradient image">
 </div>
 
 ## Getting started
