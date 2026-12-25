@@ -1,200 +1,110 @@
 # Nabla Renderer
 
-[![Blog Post](https://img.shields.io/badge/📖_Blog_Post-Intro_to_Differentiable_Rendering-blue?style=for-the-badge)](https://usharma002.github.io/posts/intro-to-differentiable-rendering/)
+[![Documentation](https://img.shields.io/badge/Documentation-3a7ca5?style=for-the-badge)](https://usharma002.github.io/nabla-renderer/)
+[![Blog Post](https://img.shields.io/badge/Blog_Post-blue?style=for-the-badge)](https://usharma002.github.io/posts/intro-to-differentiable-rendering/)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg?style=for-the-badge)
-![PyTorch](https://img.shields.io/badge/PyTorch-%23EE4C2C.svg?style=for-the-badge&logo=PyTorch&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)
 
-*This repository is the official implementation of the tutorial and blog post: [Introduction to Differentiable Rendering](https://usharma002.github.io/posts/intro-to-differentiable-rendering/).*
-
-A differentiable, physically-based renderer built in PyTorch. Nabla (∇) computes gradients of rendered images with respect to scene parameters (geometry, materials, textures), so shapes, BSDFs, and textures can be optimized directly from image-space losses.
+Nabla (∇) is a small differentiable path tracer in PyTorch. It computes the gradient of an image with respect to the scene: materials, textures, normal maps, lights and vertex positions. Each method is one short file, written to be read alongside the blog post [Foundations of Physically Based Differentiable Rendering](https://usharma002.github.io/posts/intro-to-differentiable-rendering/).
 
 <div align="center">
-  <img src="assets/teapot/teapot_main_split.png" width="80%">
+  <img src="docs/images/nabla_split.jpg" width="100%" alt="A metal nabla symbol, half render and half gradient image">
 </div>
 
-## Table of Contents
-- [Project Goals](#project-goals)
-- [Features](#features)
-- [Gradient Visualizations](#gradient-visualizations)
-- [Inverse Rendering](#inverse-rendering)
-- [Benchmarks & Performance](#benchmarks--performance)
-- [Architecture](#architecture)
-- [Getting Started](#getting-started)
-- [References](#references)
-- [License](#license)
+## Getting started
 
-## Project Goals
+Install the [PyTorch build](https://pytorch.org/get-started/locally/) for your CUDA version, then:
 
-- **Correctness first**: every gradient estimator is validated against finite-difference references before being used for optimization.
-- **First principles**: naive autodiff, boundary-aware estimators, and adjoint/replay-based methods, implemented rather than only read about.
-- **Practical inverse rendering**: recover geometry, textures, and normal maps from target images via gradient descent.
-- **Modular, inspectable code**: small, readable modules over a monolithic renderer.
+```bash
+git clone https://github.com/USharma002/nabla-renderer.git
+cd nabla-renderer
+pip install -r requirements.txt
+```
 
-## Features
+Install `cupy` as well for much faster ray tracing on the GPU.
 
-- **Differentiable ray-triangle intersection**: the BVH traversal is a non-differentiable lookup, but barycentric coordinates, hit point, depth, and interpolated normal are re-derived against the hit triangle inside the autograd graph, so gradients flow into vertex positions, normals, and camera parameters.
-- **Custom BVH**: SAH construction with two interchangeable backends: a CUDA kernel (via `cupy`) for fast primal traversal, and a pure PyTorch fallback for portability/debugging.
-- **Mitsuba-style XML scene loading**: meshes (OBJ/PLY via `trimesh`), nested transforms, named/referenced BSDFs, textures, normal maps, area lights, camera/sampler settings.
-- **BSDFs**: diffuse (Lambertian), rough metallic (Phong-style specular), perfect mirror, and dielectric (Fresnel-weighted reflection/refraction, Schlick's approximation).
-- **Differentiable texture & normal mapping**: bilinear `grid_sample` lookups, tangent-space normal mapping with per-shading-point Gram-Schmidt re-orthogonalization.
-- **Live scene editing (`MeshProxy`)**: read/write any per-triangle attribute directly (vertices, normals, albedo, roughness, IOR, UVs), with automatic BVH rebuilds on geometry edits.
-- **Chunked Monte Carlo path tracer**: BSDF-sampled unidirectional path tracing, batched in chunks to control memory at high sample counts.
-- **Gradient estimators**: Finite Differences (ground truth reference), PyTorch Autodiff (AD), **Path Replay Backpropagation (PRB)**, and **Radiative Backpropagation (RB)** for memory-efficient gradient computation.
-- **Boundary-aware estimators**: Consistent / Biased Warp (Bangaru et al. 2020) [Primary Silhouettes], Reparameterization (Loubet et al. 2019) [No Control Variates].
+```python
+from diff_render import PathTracer, load_scene_from_xml
 
-### Planned Features
+scene, camera, info = load_scene_from_xml("scenes/teapot/teapot.xml", override_res=256)
 
-- **Differentiable SDF rendering** (Vicini et al. 2022): implicit surfaces via sphere tracing, enabling topology changes during optimization.
+# Choose what to differentiate by name
+params = scene.parameters()
+[albedo] = params.optimize(["teapot.albedo"])
 
-## Gradient Visualizations
+image = PathTracer(max_depth=3, num_samples=16).sample(scene, camera)
+image.mean().backward()
+print(albedo.grad)
+```
 
-### Silhouette & Boundary Estimators
-Comparison of boundary-aware estimators against the finite-difference reference at primary visibility edges:
+The [inverse rendering guide](https://usharma002.github.io/nabla-renderer/guides/inverse-rendering.html) continues with complete optimizations of an albedo, a texture and an object's position.
+
+## Methods
+
+| Integrator | Method | Use it for |
+|---|---|---|
+| [`PathTracer`](https://usharma002.github.io/nabla-renderer/integrators/path.html) | Automatic differentiation | Materials, textures and lights |
+| [`PRBPathTracer`](https://usharma002.github.io/nabla-renderer/integrators/prb.html) | Path replay backpropagation (Vicini et al. 2021) | The same, with far less memory |
+| [`RBPathTracer`](https://usharma002.github.io/nabla-renderer/integrators/rb.html) | Radiative backpropagation (Nimier-David et al. 2020) | The same, with constant memory |
+| [`ReparamPathTracer`](https://usharma002.github.io/nabla-renderer/integrators/reparam.html) | Reparameterization (Loubet et al. 2019) | Moving objects |
+| [`WarpPathTracer`](https://usharma002.github.io/nabla-renderer/integrators/warp.html) | Warped-area sampling (Bangaru et al. 2020) | Moving objects |
+
+When an object moves, its outline moves too, and plain autodiff misses that. The last two methods include it. Here is the derivative of the image as the teapot moves sideways:
 
 <table>
   <tr>
-    <th width="25%">Base Render</th>
-    <th width="25%">Finite Difference<br>(Reference)</th>
-    <th width="25%">Consistent / Biased Warp<br>(Bangaru et al. 2020)<br>[Primary Silhouettes]</th>
-    <th width="25%">Reparameterization<br>(Loubet et al. 2019)<br>[No Control Variates]</th>
+    <th width="25%">Render</th>
+    <th width="25%">Finite differences</th>
+    <th width="25%">Warped-area sampling</th>
+    <th width="25%">Reparameterization</th>
   </tr>
   <tr>
-    <td><img src="assets/teapot/boundary/primal.png" width="100%"></td>
-    <td><img src="assets/teapot/boundary/fd_grad_coolwarm.png" width="100%"></td>
-    <td><img src="assets/teapot/boundary/warp_jvp_coolwarm.png" width="100%"></td>
-    <td><img src="assets/teapot/boundary/reparam_jvp_coolwarm.png" width="100%"></td>
+    <td><img src="assets/teapot/boundary/primal.png" width="100%" alt="Teapot"></td>
+    <td><img src="assets/teapot/boundary/fd_grad_coolwarm.png" width="100%" alt="Reference derivative"></td>
+    <td><img src="assets/teapot/boundary/warp_jvp_coolwarm.png" width="100%" alt="Derivative from warped-area sampling"></td>
+    <td><img src="assets/teapot/boundary/reparam_jvp_coolwarm.png" width="100%" alt="Derivative from reparameterization"></td>
   </tr>
 </table>
 
-### Scene Parameter Gradient Maps
-High-quality gradient maps generated via finite differences with Common Random Numbers (CRN) across geometric translations, materials, and roughness:
+## Inverse rendering
 
-| Scene & Parameter | Base Render | Perturbed Render | Gradient Heatmap |
-| :--- | :---: | :---: | :---: |
-| **CBox Bunny**<br>*(Translation: $h=0.01$)* | <img src="assets/cbox_bunny/cbox_bunny_base.png" width="100%"> | <img src="assets/cbox_bunny/cbox_bunny_pert_x_shift_h_0.01.png" width="100%"> | <img src="assets/cbox_bunny/cbox_bunny_fd_grad_x_shift_h_0.01.png" width="100%"> |
-| **CBox Bunny**<br>*(Albedo: $h=0.1$)* | <img src="assets/cbox_bunny/cbox_bunny_base.png" width="100%"> | <img src="assets/cbox_bunny/cbox_bunny_pert_albedo_red_h_0.1.png" width="100%"> | <img src="assets/cbox_bunny/cbox_bunny_fd_grad_albedo_red_h_0.1.png" width="100%"> |
-| **Box Cubes**<br>*(Translation: $h=0.01$)* | <img src="assets/box_cubes/box_cubes_base.png" width="100%"> | <img src="assets/box_cubes/box_cubes_pert_x_shift_h_0.01.png" width="100%"> | <img src="assets/box_cubes/box_cubes_fd_grad_x_shift_h_0.01.png" width="100%"> |
-| **Box Cubes**<br>*(Floor Roughness: $h=0.1$)* | <img src="assets/box_cubes/box_cubes_base.png" width="100%"> | <img src="assets/box_cubes/box_cubes_pert_h_0.1.png" width="100%"> | <img src="assets/box_cubes/box_cubes_fd_grad_h_0.1.png" width="100%"> |
-| **Shadow Glossy**<br>*(Translation: $h=0.01$)* | <img src="assets/shadow_glossy/shadow_glossy_base.png" width="100%"> | <img src="assets/shadow_glossy/shadow_glossy_pert_mesh_1_x_shift_h_0.01.png" width="100%"> | <img src="assets/shadow_glossy/shadow_glossy_fd_grad_mesh_1_x_shift_h_0.01.png" width="100%"> |
-| **Teapot**<br>*(Translation: $h=0.01$)* | <img src="assets/teapot/teapot_base.png" width="100%"> | <img src="assets/teapot/teapot_pert_x_shift_h_0.01.png" width="100%"> | <img src="assets/teapot/teapot_fd_grad_x_shift_h_0.01.png" width="100%"> |
-| **Teapot**<br>*(Roughness: $h=0.1$)* | <img src="assets/teapot/teapot_base.png" width="100%"> | <img src="assets/teapot/teapot_pert_roughness_h_0.1.png" width="100%"> | <img src="assets/teapot/teapot_fd_grad_roughness_h_0.1.png" width="100%"> |
+A planet's texture and a floor's normal map (brightened), recovered from a target image:
 
-## Inverse Rendering
+<table>
+  <tr>
+    <th width="33%">Initial</th>
+    <th width="33%">Target</th>
+    <th width="33%">Result</th>
+  </tr>
+  <tr>
+    <td><img src="assets/planets/initial_render.png" width="100%" alt="Mars"></td>
+    <td><img src="assets/planets/target_render.png" width="100%" alt="Earth"></td>
+    <td><img src="assets/planets/render_timelapse.gif" width="100%" alt="The planet turning from Mars into Earth"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/steps_initial.jpg" width="100%" alt="Flat floor"></td>
+    <td><img src="docs/images/steps_target.jpg" width="100%" alt="Floor with a spiral relief"></td>
+    <td><img src="docs/images/steps_final.jpg" width="100%" alt="Recovered relief"></td>
+  </tr>
+</table>
 
-### Texture Reconstruction
-Optimizing a planet's surface texture from a target render:
+More images are in the [gallery](https://usharma002.github.io/nabla-renderer/gallery.html).
 
-| Initial Render | Target Render | Optimization Progress |
-| :---: | :---: | :---: |
-| <img src="assets/planets/initial_render.png" width="100%"> | <img src="assets/planets/target_render.png" width="100%"> | <img src="assets/planets/render_timelapse.gif" width="100%"> |
+## Benchmarks
 
-| Initial Texture | Target Texture | Texture Timelapse |
-| :---: | :---: | :---: |
-| <img src="assets/planets/initial_texture.png" width="100%"> | <img src="assets/planets/target_texture.png" width="100%"> | <img src="assets/planets/texture_timelapse.gif" width="100%"> |
-
-### Normal Map Reconstruction
-Recovering surface normals from a target render:
-
-| Initial Render | Target Render | Optimization Progress |
-| :---: | :---: | :---: |
-| <img src="assets/steps/initial_render.png" width="100%"> | <img src="assets/steps/target_render.png" width="100%"> | <img src="assets/steps/render_timelapse.gif" width="100%"> |
-
-| Initial Normal Map | Target Normal Map | Normal Map Timelapse |
-| :---: | :---: | :---: |
-| <img src="assets/steps/initial_normal.png" width="100%"> | <img src="assets/steps/target_normal.png" width="100%"> | <img src="assets/steps/normal_timelapse.gif" width="100%"> |
-
-
-## Benchmarks & Performance
-
-We evaluate standard **Automatic Differentiation (AD)** against advanced estimators (**Path Replay Backpropagation (PRB)** and **Radiative Backpropagation (RB)**) on the **Box Cubes** scene (`scenes/box_cubes/box_cubes.xml`) across sample counts (SPP) at 512×512 resolution:
+At 512×512 and 128 samples per pixel, path replay needs 10 times less memory than autodiff and radiative backpropagation 28 times less. They take 2.0 and 1.5 times as long. `python tests/benchmark.py` repeats the measurement.
 
 <div align="center">
-  <img src="assets/benchmarks/method_comparison_histogram.png" width="98%">
-  <p><i>Figure: Performance and VRAM consumption benchmark evaluated on the Box Cubes scene.</i></p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark_dark.svg">
+    <img src="docs/images/benchmark_light.svg" width="98%" alt="Peak memory and time of the three methods">
+  </picture>
 </div>
 
-- **Memory Efficiency**: Path Replay Backpropagation (PRB) and Radiative Backpropagation (RB) achieve up to a **9.2× VRAM reduction** over standard PyTorch AD at 512×512 resolution (509 MB vs 4,668 MB).
-- **Reproducibility**: Run `python tests/benchmark.py` to regenerate `benchmark_results.csv` and the publication figure.
+## Planned
 
-
-## Architecture
-
-1. **Scene loading**: `scene_parser.py` parses an XML scene into `Scene`, `Camera`, and per-mesh `GeometryData`/`MaterialData`.
-2. **Ray generation**: `camera.py` generates (optionally jittered) primary rays from the sensor.
-3. **Intersection**: `scene.py` → `mesh.py`/`primitives.py` batch all meshes into one BVH (`bvh.py`) and re-derive intersection attributes differentiably.
-4. **Shading**: `bsdf.py` evaluates/samples the appropriate BSDF per hit, dispatched through `CompositeBSDF`.
-5. **Integration**: `path.py` accumulates radiance along sampled paths and tone-maps the result.
-6. **Differentiation**: `loss.backward()` propagates gradients through every step above to scene parameters.
-
-```
-diff_render/
-├── scene.py            # Scene graph, mesh batching/finalization
-├── scene_parser.py      # Mitsuba-style XML scene loader
-├── camera.py            # Perspective camera, ray generation
-├── mesh.py              # MeshProxy: editable, differentiable mesh views
-├── primitives.py        # Geometry/material data, BVH-integrated intersection
-├── bvh.py               # SAH BVH construction, CUDA + PyTorch traversal
-├── bsdf.py              # Diffuse, metallic, mirror, dielectric BSDFs
-├── path.py              # Autodiff (AD) Monte Carlo path tracer
-├── prb.py               # Path Replay Backpropagation (PRB)
-├── rb.py                # Radiative Backpropagation (RB)
-├── edge.py              # Edge sampling
-└── texture.py / ray.py / intersection.py / utils.py
-tests/                   # Automated benchmarks & publication plot generators
-scenes/                  # XML scene descriptions + assets
-```
-
-## Getting Started
-
-### Installation
-
-1. **Clone the repository:**
-   ```bash
-   git clone https://github.com/usharma002/nabla-renderer.git
-   cd nabla-renderer
-   ```
-2. **Install PyTorch (Recommended):**
-   Before installing the rest of the requirements, it is highly recommended to install the PyTorch version that matches your local CUDA installation to ensure GPU support works correctly. See the [official PyTorch installation guide](https://pytorch.org/get-started/locally/).
-3. **Install dependencies:**
-   ```bash
-   pip install -r requirements.txt
-   ```
-   *Dependencies include: Python 3.11+, PyTorch, NumPy, `trimesh`, Pillow, Pandas, Matplotlib, ImageIO.*  
-   *(Optional) `cupy` enables the CUDA BVH traversal kernel, falling back to pure PyTorch otherwise.*
-
-### Usage Example
-
-```python
-import torch
-from diff_render import load_scene_from_xml, PathTracer
-
-# Load scene and perspective camera
-scene, camera, info = load_scene_from_xml("scenes/teapot/teapot.xml", device="cuda", override_res=256)
-
-# Enable gradients for scene parameters (e.g. albedo, roughness, geometry)
-mesh = scene.get_mesh("teapot")
-teapot_albedo = mesh.albedo.detach().clone().requires_grad_(True)
-mesh.albedo = teapot_albedo
-
-# Initialize path tracer and define target image
-integrator = PathTracer(max_depth=5, num_samples=128)
-target_img = torch.zeros((256, 256, 3), device="cuda")
-
-# Render image & propagate gradients back to scene parameters
-rendered_img = integrator.sample(scene, camera)
-loss = ((rendered_img - target_img) ** 2).mean()
-loss.backward()
-
-print("Albedo gradient:", teapot_albedo.grad.shape)
-```
-
-## References
-
-- [Mitsuba Renderer Documentation](https://www.mitsuba-renderer.org/)
+- Differentiable rendering of signed distance functions (Vicini et al. 2022)
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-*Note: This project was primarily created for educational purposes alongside the associated blog post.*
+[MIT](LICENSE). The paper figures in `docs/images/post` belong to their authors.

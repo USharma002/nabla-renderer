@@ -1,66 +1,74 @@
 import torch
 import torch.nn.functional as F
 
-from .utils import normalize
+from .utils import dot, normalize
 
 
-def sample_textures(hit_uv, tex_idx, textures, base_color):
-    """Sample the texture assigned to each hit."""
+def lookup(texture: torch.Tensor, uv: torch.Tensor) -> torch.Tensor:
+    """Bilinear lookup of an (H, W, 3) texture at (N, 2) coordinates."""
+    # grid_sample expects coordinates in [-1, 1], with v pointing down
+    x = 2.0 * uv[:, 0] - 1.0
+    y = 1.0 - 2.0 * uv[:, 1]
+    grid = torch.stack((x, y), dim=-1)
+
+    color = F.grid_sample(
+        texture.permute(2, 0, 1)[None],
+        grid[None, None],
+        mode="bilinear",
+        padding_mode="reflection",
+        align_corners=False,
+    )
+    return color[0, :, 0].T
+
+
+def apply_textures(textures, mesh_index, uv, albedo):
+    """Replace the albedo of hits on textured meshes. `textures` has one entry per mesh."""
     for i, texture in enumerate(textures):
-        # Create a mask for the current texture index
-        mask = tex_idx == i
-        if not mask.any():
+        if texture is None:
             continue
 
-        # Sample the texture using grid sampling
-        grid = (hit_uv[mask] * 2 - 1).view(1, 1, -1, 2)
-        grid[..., 1] *= -1  # Flip V to match standard UV mapping
-        texture = texture.permute(2, 0, 1).unsqueeze(0)
+        mask = mesh_index == i
+        color = lookup(texture, uv[mask])
+        albedo = albedo.index_put((mask,), color)
 
-        color = F.grid_sample(texture, grid, mode="bilinear",
-                              padding_mode="reflection", align_corners=False)
-        sampled_color = color.squeeze(0).squeeze(1).T
-        base_color = torch.where(mask.unsqueeze(-1), sampled_color, base_color)
-
-    return base_color
+    return albedo
 
 
-def sample_normal_maps(
-        hit_uv: torch.Tensor,
-        norm_idx: torch.Tensor,
-        normal_maps: list[torch.Tensor],
-        base_normal: torch.Tensor,
-        hit_T: torch.Tensor,
-        hit_B: torch.Tensor,
-    ) -> torch.Tensor:
-    
-    """Sample normal maps and transform them from tangent to world space."""
+def apply_normal_maps(normal_maps, mesh_index, uv, normal, tangent, bitangent):
+    """Perturb the normal of hits on meshes with a normal map."""
     for i, normal_map in enumerate(normal_maps):
-
-        # Create a mask for the current normal map index
-        mask = norm_idx == i
-        if not mask.any():
+        if normal_map is None:
             continue
 
-        # Sample the normal map using grid sampling
-        grid = (hit_uv[mask] * 2 - 1).view(1, 1, -1, 2)
-        grid[..., 1] *= -1  # Flip V to match standard UV mapping
-        normal_map = normal_map.permute(2, 0, 1).unsqueeze(0)
+        mask = mesh_index == i
+        N = normal[mask]
+        T = tangent[mask]
+        B = bitangent[mask]
 
-        n = F.grid_sample(normal_map, grid, mode="bilinear",
-                           padding_mode="reflection", align_corners=False)
-        n = 2 * n.squeeze(0).squeeze(1).T - 1  # [0,1] -> [-1,1]
+        # Gram-Schmidt orthogonalization
+        T = normalize(T - N * dot(T, N))
+        B = normalize(B - N * dot(B, N) - T * dot(B, T))
 
-        # Transform the sampled normals from tangent space to world space
-        N = base_normal[mask]
-        T = hit_T[mask]
-        B = hit_B[mask]
-        
-        # Orthogonalize T and B with respect to N (Gram-Schmidt)
-        T = normalize(T - N * (T * N).sum(-1, keepdim=True))
-        B = normalize(B - N * (B * N).sum(-1, keepdim=True) - T * (B * T).sum(-1, keepdim=True))
+        # Colors in [0, 1] -> vectors in [-1, 1]
+        local = 2.0 * lookup(normal_map, uv[mask]) - 1.0
+        perturbed = T * local[:, 0:1] + B * local[:, 1:2] + N * local[:, 2:3]
 
-        sampled_normal = normalize(T * n[..., 0:1] + B * n[..., 1:2] + N * n[..., 2:3])
-        base_normal = torch.where(mask.unsqueeze(-1), sampled_normal, base_normal)
+        normal = normal.index_put((mask,), normalize(perturbed))
 
-    return base_normal
+    return normal
+
+
+def tangent_frame(corners, uvs):
+    """Directions in which u and v increase over each triangle."""
+    edge1 = corners[:, 1] - corners[:, 0]
+    edge2 = corners[:, 2] - corners[:, 0]
+
+    du1, dv1 = (uvs[:, 1] - uvs[:, 0]).split(1, dim=-1)
+    du2, dv2 = (uvs[:, 2] - uvs[:, 0]).split(1, dim=-1)
+
+    det = du1 * dv2 - dv1 * du2
+    sign = torch.where(det < 0.0, -1.0, 1.0)
+
+    tangent = normalize((edge1 * dv2 - edge2 * dv1) * sign)
+    bitangent = normalize((edge2 * du1 - edge1 * du2) * sign)
+    return tangent, bitangent

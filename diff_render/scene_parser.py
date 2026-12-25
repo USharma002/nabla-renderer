@@ -1,349 +1,272 @@
+"""Loads the subset of the Mitsuba XML format that the scenes in this repository use."""
 import os
 import xml.etree.ElementTree as ET
+
 import numpy as np
 import torch
 import trimesh
+from PIL import Image
+from trimesh.transformations import rotation_matrix, translation_matrix
 
-from .scene import Scene
+from .bsdf import BSDFType
 from .camera import Camera
-from .bsdf import DiffuseBSDF, MetallicBSDF, MirrorBSDF, DielectricBSDF, BSDFType
-from .primitives import GeometryData, MaterialData
-from .utils import normalize
+from .mesh import Mesh
+from .scene import Scene
+
+METALS = {'metallic', 'metal', 'conductor', 'roughconductor', 'plastic', 'roughplastic'}
+MIRRORS = {'mirror', 'smoothconductor'}
+GLASS = {'dielectric', 'glass', 'roughdielectric'}
 
 
-class XMLSceneParser:
-    """Mitsuba XML scene parser with mesh ID and transform support."""
-    
-    def __init__(self, device='cuda'):
-        self.device = torch.device(device if torch.cuda.is_available() else 'cpu')
-        self.bsdf_dict = {}
+# Values
 
-    def parse_vector(self, val_str, default=None):
-        if not val_str:
-            return default
-        parts = [float(p) for p in val_str.replace(',', ' ').strip().split() if p]
-        if len(parts) == 1:
-            return [parts[0], parts[0], parts[0]]
-        return parts if parts else default
+def parse_numbers(text):
+    return [float(x) for x in text.replace(',', ' ').split()]
 
-    def parse_color(self, elem, default=[0.8, 0.8, 0.8]):
-        if elem is None:
-            return default
-        if 'value' in elem.attrib:
-            return self.parse_vector(elem.attrib['value'], default)
-        for child in elem:
-            if child.tag in ['color', 'rgb', 'spectrum']:
-                return self.parse_vector(child.attrib.get('value'), default)
-        return default
 
-    def parse_transform(self, elem):
-        if elem is None:
-            return np.eye(4, dtype=np.float32)
+def parse_vector(text):
+    """Three numbers. A single number is repeated."""
+    vector = parse_numbers(text)
+    if len(vector) == 1:
+        vector = vector * 3
+    return vector
 
-        M = np.eye(4, dtype=np.float32)
-        for child in elem:
-            tag = child.tag.lower()
-            if tag == 'matrix':
-                vals = [float(x) for x in child.attrib.get('value', '').replace(',', ' ').split() if x]
-                if len(vals) == 16:
-                    child_m = np.array(vals, dtype=np.float32).reshape(4, 4)
-                    M = child_m @ M
-            elif tag == 'scale':
-                s = self.parse_vector(child.attrib.get('value'))
-                if not s:
-                    s = [float(child.attrib.get('x', 1)), float(child.attrib.get('y', 1)), float(child.attrib.get('z', 1))]
-                scale_m = np.diag([s[0], s[1], s[2], 1.0]).astype(np.float32)
-                M = scale_m @ M
-            elif tag == 'translate':
-                t = self.parse_vector(child.attrib.get('value'))
-                if not t:
-                    t = [float(child.attrib.get('x', 0)), float(child.attrib.get('y', 0)), float(child.attrib.get('z', 0))]
-                trans_m = np.eye(4, dtype=np.float32)
-                trans_m[:3, 3] = t
-            elif tag == 'rotate':
-                axis = [float(child.attrib.get('x', 0)), float(child.attrib.get('y', 0)), float(child.attrib.get('z', 0))]
-                angle_deg = float(child.attrib.get('angle', 0))
-                rot_m = trimesh.transformations.rotation_matrix(np.radians(angle_deg), axis).astype(np.float32)
-                M = rot_m @ M
-            elif tag == 'lookat':
-                origin = self.parse_vector(child.attrib.get('origin'), [0, 0, 0])
-                target = self.parse_vector(child.attrib.get('target'), [0, 0, 0])
-                up = self.parse_vector(child.attrib.get('up'), [0, 1, 0])
-                
-                pos = np.array(origin, dtype=np.float32)
-                tgt = np.array(target, dtype=np.float32)
-                u = np.array(up, dtype=np.float32)
-                
-                forward = tgt - pos
-                f_norm = np.linalg.norm(forward)
-                forward = forward / (f_norm + 1e-8)
-                
-                right = np.cross(forward, u)
-                r_norm = np.linalg.norm(right)
-                right = right / (r_norm + 1e-8)
-                
-                cam_up = np.cross(right, forward)
-                cam_up = cam_up / (np.linalg.norm(cam_up) + 1e-8)
-                
-                lookat_m = np.eye(4, dtype=np.float32)
-                lookat_m[:3, 0] = right
-                lookat_m[:3, 1] = cam_up
-                lookat_m[:3, 2] = forward
-                lookat_m[:3, 3] = pos
-                M = lookat_m @ M
+
+def parse_properties(elem):
+    """The named values inside an element, e.g. <float name="fov" value="45"/>."""
+    properties = {}
+    for child in elem:
+        if child.get('value') is not None:
+            properties[child.get('name')] = child.get('value')
+    return properties
+
+
+def parse_color(elem, default):
+    for child in elem:
+        if child.tag in ('color', 'rgb', 'spectrum'):
+            return parse_vector(child.get('value'))
+    return default
+
+
+# Transforms
+
+def look_at_matrix(origin, target, up):
+    """Camera-to-world matrix with the columns right, up, forward and position."""
+    forward = np.subtract(target, origin)
+    forward /= np.linalg.norm(forward)
+
+    right = np.cross(forward, up)
+    right /= np.linalg.norm(right)
+
+    M = np.eye(4)
+    M[:3, 0] = right
+    M[:3, 1] = np.cross(right, forward)
+    M[:3, 2] = forward
+    M[:3, 3] = origin
+    return M
+
+
+def parse_xyz(elem, default):
+    """Either value="1 2 3" or x="1" y="2" z="3"."""
+    if elem.get('value'):
+        return parse_vector(elem.get('value'))
+
+    x = float(elem.get('x', default))
+    y = float(elem.get('y', default))
+    z = float(elem.get('z', default))
+    return [x, y, z]
+
+
+def parse_transform_step(elem):
+    if elem.get('origin'):
+        origin = parse_numbers(elem.get('origin'))
+        target = parse_numbers(elem.get('target'))
+        up = parse_numbers(elem.get('up'))
+        return look_at_matrix(origin, target, up)
+
+    if elem.tag == 'matrix':
+        return np.reshape(parse_numbers(elem.get('value')), (4, 4))
+
+    if elem.tag == 'translate':
+        return translation_matrix(parse_xyz(elem, default=0.0))
+
+    if elem.tag == 'scale':
+        x, y, z = parse_xyz(elem, default=1.0)
+        return np.diag([x, y, z, 1.0])
+
+    if elem.tag == 'rotate':
+        angle = np.radians(float(elem.get('angle')))
+        axis = parse_xyz(elem, default=0.0)
+        return rotation_matrix(angle, axis)
+
+    raise ValueError(f"Unsupported transform: <{elem.tag}>")
+
+
+def parse_transform(elem):
+    """Combine all steps of a <transform> into one matrix."""
+    M = np.eye(4)
+    if elem is None:
         return M
 
-    def parse_bsdf(self, elem):
-        if elem is None:
-            return DiffuseBSDF(albedo=[0.8, 0.8, 0.8], device=self.device)
+    # The look-at can also be written on the <transform> itself
+    if elem.get('origin'):
+        return parse_transform_step(elem)
 
-        if elem.tag == 'ref' or elem.attrib.get('type') == 'ref':
-            ref_id = elem.attrib.get('id') or elem.attrib.get('value')
-            if ref_id in self.bsdf_dict:
-                return self.bsdf_dict[ref_id]
+    for child in elem:
+        M = parse_transform_step(child) @ M
+    return M
 
-        bsdf_type = elem.attrib.get('type', 'diffuse').lower()
-        
-        texture_path = None
-        normal_path = None
-        for child in elem:
-            name = child.attrib.get('name', '')
-            path = None
-            
-            if child.tag == 'texture':
-                sub = next((s for s in child if s.tag == 'string' and s.attrib.get('name') == 'filename'), None)
-                if sub is not None:
-                    path = sub.attrib.get('value')
-            elif child.tag == 'string' and name in ('texture', 'filename', 'normalmap', 'normal'):
-                path = child.attrib.get('value')
-                
-            if path:
-                if name in ('normalmap', 'normal'):
-                    normal_path = path
-                else:
-                    texture_path = path
 
-        if bsdf_type in ['diffuse', 'lambertian']:
-            bsdf_obj = DiffuseBSDF(albedo=self.parse_color(elem, [0.8, 0.8, 0.8]), device=self.device)
-        elif bsdf_type in ['mirror', 'smoothconductor']:
-            bsdf_obj = MirrorBSDF(albedo=self.parse_color(elem, [1.0, 1.0, 1.0]), device=self.device)
-        elif bsdf_type in ['dielectric', 'glass', 'roughdielectric']:
-            ior = 1.5
-            for child in elem:
-                if child.attrib.get('name') in ['int_ior', 'ext_ior', 'ior']:
-                    ior = float(child.attrib.get('value', 1.5))
-            bsdf_obj = DielectricBSDF(albedo=[1.0, 1.0, 1.0], ior=ior, device=self.device)
-        elif bsdf_type in ['metallic', 'metal', 'roughconductor', 'conductor', 'roughplastic', 'plastic']:
-            albedo = self.parse_color(elem, [0.85, 0.85, 0.9])
-            roughness = 0.08
-            for child in elem:
-                if child.attrib.get('name') in ['roughness', 'alpha']:
-                    roughness = float(child.attrib.get('value', 0.08))
-            bsdf_obj = MetallicBSDF(albedo=albedo, roughness=roughness, device=self.device)
-        else:
-            bsdf_obj = DiffuseBSDF(albedo=[0.8, 0.8, 0.8], device=self.device)
+# Scene objects
 
-        if texture_path:
-            bsdf_obj.texture_path = texture_path
-        if normal_path:
-            bsdf_obj.normal_path = normal_path
-        return bsdf_obj
+def parse_camera(elem, override_res, device):
+    if elem is None:
+        return Camera(res=override_res or 512, device=device)
 
-    def _mesh_to_tensors(self, loaded_mesh, bsdf, radiance=None, tex_idx=-1, normal_idx=-1):
-        vertices = torch.tensor(loaded_mesh.vertices, dtype=torch.float32, device=self.device)
-        faces = loaded_mesh.faces
-        N = len(faces)
+    properties = parse_properties(elem)
+    for film in elem.findall('film'):
+        properties.update(parse_properties(film))
 
-        v0, v1, v2 = vertices[faces[:, 0]], vertices[faces[:, 1]], vertices[faces[:, 2]]
+    if override_res:
+        res = override_res
+    else:
+        res = int(properties.get('width', 512)), int(properties.get('height', 512))
 
-        if hasattr(loaded_mesh, 'vertex_normals') and loaded_mesh.vertex_normals is not None and len(loaded_mesh.vertex_normals) > 0:
-            normals = torch.tensor(loaded_mesh.vertex_normals, dtype=torch.float32, device=self.device)
-            n0, n1, n2 = normals[faces[:, 0]], normals[faces[:, 1]], normals[faces[:, 2]]
-            n0, n1, n2 = normalize(n0), normalize(n1), normalize(n2)
-        else:
-            e1, e2 = v1 - v0, v2 - v0
-            fn = normalize(torch.linalg.cross(e1, e2, dim=-1))
-            n0, n1, n2 = fn, fn, fn
+    M = parse_transform(elem.find('transform'))
+    up = M[:3, 1]
+    forward = M[:3, 2]
+    position = M[:3, 3]
 
-        if hasattr(loaded_mesh, 'visual') and hasattr(loaded_mesh.visual, 'uv') and loaded_mesh.visual.uv is not None and len(loaded_mesh.visual.uv) > 0:
-            uvs = torch.tensor(loaded_mesh.visual.uv, dtype=torch.float32, device=self.device)
-            uv0, uv1, uv2 = uvs[faces[:, 0]], uvs[faces[:, 1]], uvs[faces[:, 2]]
-        else:
-            uv0 = torch.zeros((N, 2), dtype=torch.float32, device=self.device)
-            uv1 = torch.zeros((N, 2), dtype=torch.float32, device=self.device)
-            uv2 = torch.zeros((N, 2), dtype=torch.float32, device=self.device)
+    return Camera(
+        pos=position,
+        target=position + forward,
+        up=up,
+        fov=float(properties.get('fov', 60.0)),
+        res=res,
+        device=device,
+    )
 
-        # Compute Tangent Space
-        delta_pos1 = v1 - v0
-        delta_pos2 = v2 - v0
-        delta_uv1 = uv1 - uv0
-        delta_uv2 = uv2 - uv0
 
-        r = 1.0 / (delta_uv1[:, 0] * delta_uv2[:, 1] - delta_uv1[:, 1] * delta_uv2[:, 0] + 1e-8)
-        tan = (delta_pos1 * delta_uv2[:, 1].unsqueeze(-1) - delta_pos2 * delta_uv1[:, 1].unsqueeze(-1)) * r.unsqueeze(-1)
-        bitan = (delta_pos2 * delta_uv1[:, 0].unsqueeze(-1) - delta_pos1 * delta_uv2[:, 0].unsqueeze(-1)) * r.unsqueeze(-1)
-        tan = normalize(tan)
-        bitan = normalize(bitan)
+def parse_material(elem):
+    """Material arguments for Mesh.from_trimesh."""
+    if elem is None:
+        return {}
 
-        tex_idx_tensor = torch.full((N,), tex_idx, dtype=torch.long, device=self.device)
-        normal_idx_tensor = torch.full((N,), normal_idx, dtype=torch.long, device=self.device)
+    properties = parse_properties(elem)
+    bsdf_type = elem.get('type', 'diffuse').lower()
 
-        albedo_val = bsdf.albedo if hasattr(bsdf, 'albedo') else [0.8, 0.8, 0.8]
-        albedo_vec = torch.as_tensor(albedo_val, dtype=torch.float32, device=self.device)
-        albedo = albedo_vec.unsqueeze(0).expand(N, 3).contiguous()
+    if bsdf_type in METALS:
+        roughness = properties.get('roughness') or properties.get('alpha') or 0.08
+        return {
+            'bsdf_type': BSDFType.METALLIC,
+            'albedo': parse_color(elem, default=[0.85, 0.85, 0.9]),
+            'roughness': float(roughness),
+        }
 
-        if isinstance(bsdf, (MetallicBSDF, MirrorBSDF)):
-            bsdf_type_val = int(BSDFType.METALLIC)
-        elif isinstance(bsdf, DielectricBSDF):
-            bsdf_type_val = int(BSDFType.DIELECTRIC)
-        else:
-            bsdf_type_val = int(BSDFType.DIFFUSE)
+    if bsdf_type in MIRRORS:
+        return {
+            'bsdf_type': BSDFType.METALLIC,
+            'albedo': parse_color(elem, default=[1.0, 1.0, 1.0]),
+            'roughness': 0.0,
+        }
 
-        bsdf_type = torch.full((N,), bsdf_type_val, dtype=torch.long, device=self.device)
-        roughness_val = getattr(bsdf, 'roughness', 0.0 if bsdf_type_val == int(BSDFType.METALLIC) else 1.0)
-        roughness = torch.full((N,), roughness_val, dtype=torch.float32, device=self.device)
-        ior_val = getattr(bsdf, 'ior', 1.0)
-        ior = torch.full((N,), ior_val, dtype=torch.float32, device=self.device)
+    if bsdf_type in GLASS:
+        ior = properties.get('int_ior') or properties.get('ior') or 1.5
+        return {
+            'bsdf_type': BSDFType.DIELECTRIC,
+            'albedo': [1.0, 1.0, 1.0],
+            'ior': float(ior),
+        }
 
-        if radiance is not None:
-            emission = torch.as_tensor(radiance, dtype=torch.float32, device=self.device).unsqueeze(0).expand(N, 3).contiguous()
-        else:
-            emission = torch.zeros(N, 3, dtype=torch.float32, device=self.device)
+    return {
+        'bsdf_type': BSDFType.DIFFUSE,
+        'albedo': parse_color(elem, default=[0.8, 0.8, 0.8]),
+    }
 
-        vertex_ids = torch.as_tensor(faces, dtype=torch.long, device=self.device)
-        geo = GeometryData(v0, v1, v2, n0, n1, n2, uv0, uv1, uv2, tan, bitan, vertex_ids)
-        mat = MaterialData(albedo, emission, bsdf_type, roughness, ior, tex_idx_tensor, normal_idx_tensor)
-        return geo, mat
 
-    def load(self, xml_path, override_res=None):
-        if not os.path.exists(xml_path):
-            raise FileNotFoundError(f"Scene XML file not found at: {xml_path}")
+def parse_images(elem, folder, device):
+    """Load the texture and normal map of a BSDF, if it has any."""
+    if elem is None:
+        return {}
 
-        base_dir = os.path.dirname(os.path.abspath(xml_path))
-        tree = ET.parse(xml_path)
-        root = tree.getroot()
+    properties = parse_properties(elem)
+    for texture in elem.findall('texture'):
+        name = texture.get('name', 'texture')
+        properties[name] = parse_properties(texture)['filename']
 
-        scene = Scene()
-        camera = None
-        scene_info = {'integrator': 'path', 'sample_count': 128}
+    texture = properties.get('texture') or properties.get('filename')
+    normal_map = properties.get('normal') or properties.get('normalmap')
 
-        integrator_elem = root.find('integrator')
-        if integrator_elem is not None:
-            scene_info['integrator'] = integrator_elem.attrib.get('type', 'path')
+    images = {}
+    if texture:
+        images['texture'] = load_image(os.path.join(folder, texture), device)
+    if normal_map:
+        images['normal_map'] = load_image(os.path.join(folder, normal_map), device)
+    return images
 
-        sampler_elem = root.find('sampler')
-        if sampler_elem is not None:
-            for child in sampler_elem:
-                if child.attrib.get('name') in ['sampleCount', 'sample_count', 'count']:
-                    scene_info['sample_count'] = int(child.attrib.get('value', 128))
 
-        for bsdf_elem in root.findall('bsdf'):
-            bsdf_id = bsdf_elem.attrib.get('id')
-            if bsdf_id:
-                self.bsdf_dict[bsdf_id] = self.parse_bsdf(bsdf_elem)
+def load_image(path, device):
+    image = np.array(Image.open(path).convert('RGB'))
+    return torch.from_numpy(image).float().to(device) / 255.0
 
-        camera_elem = root.find('camera') or root.find('sensor')
-        if camera_elem is not None:
-            fov, width, height = 60.0, 512, 512
-            origin, target, up = [0.0, 1.0, 5.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]
 
-            def scan_camera_children(parent):
-                nonlocal fov, width, height, origin, target, up
-                for child in parent:
-                    name = child.attrib.get('name', '').lower()
-                    if child.tag == 'float' and name == 'fov':
-                        fov = float(child.attrib.get('value', fov))
-                    elif child.tag == 'integer' and name in ['width', 'res_x']:
-                        width = int(child.attrib.get('value', width))
-                    elif child.tag == 'integer' and name in ['height', 'res_y']:
-                        height = int(child.attrib.get('value', height))
-                    elif child.tag == 'film':
-                        scan_camera_children(child)
-                    elif child.tag in ['transform', 'lookat']:
-                        sub_lookat = child if child.tag == 'lookat' else child.find('lookat')
-                        if sub_lookat is None and child.tag == 'transform' and child.attrib.get('origin'):
-                            sub_lookat = child
-                        if sub_lookat is not None:
-                            origin = self.parse_vector(sub_lookat.attrib.get('origin'), origin)
-                            target = self.parse_vector(sub_lookat.attrib.get('target'), target)
-                            up = self.parse_vector(sub_lookat.attrib.get('up'), up)
+def parse_mesh(elem, shared_bsdfs, folder, device):
+    # Load the geometry
+    path = os.path.join(folder, parse_properties(elem)['filename'])
+    geometry = trimesh.load(path, force='mesh', process=False)
+    geometry.apply_transform(parse_transform(elem.find('transform')))
+    trimesh.repair.fix_winding(geometry)
 
-            scan_camera_children(camera_elem)
+    # The BSDF is defined here, or shared and referenced by its id
+    ref = elem.find('ref')
+    if ref is not None:
+        bsdf = shared_bsdfs[ref.get('id')]
+    else:
+        bsdf = elem.find('bsdf')
 
-            if override_res is not None:
-                if isinstance(override_res, (tuple, list)):
-                    width, height = override_res[0], override_res[1]
-                else:
-                    width, height = override_res, override_res
+    material = parse_material(bsdf)
+    material.update(parse_images(bsdf, folder, device))
 
-            camera = Camera(pos=origin, target=target, up=up, fov=fov, res=(width, height), device=self.device)
+    emitter = elem.find('emitter')
+    if emitter is not None:
+        material['emission'] = parse_color(emitter, default=[10.0, 10.0, 10.0])
 
-        if camera is None:
-            camera = Camera(device=self.device)
+    return Mesh.from_trimesh(geometry, device, **material)
 
-        mesh_elems = root.findall('mesh') + root.findall('shape')
-        for mesh_elem in mesh_elems:
-            mesh_id = mesh_elem.attrib.get('id') or mesh_elem.attrib.get('name')
-            filename = mesh_elem.attrib.get('filename')
-            if not filename:
-                for child in mesh_elem:
-                    if child.tag == 'string' and child.attrib.get('name') in ['filename', 'file']:
-                        filename = child.attrib.get('value')
 
-            if not filename:
-                continue
+def parse_info(root):
+    """Suggested integrator and sample count of the scene."""
+    info = {'integrator': 'path', 'sample_count': 128}
 
-            mesh_path = os.path.join(base_dir, filename)
-            if not os.path.exists(mesh_path):
-                print(f"Warning: Mesh file {mesh_path} not found.")
-                continue
+    integrator = root.find('integrator')
+    if integrator is not None:
+        info['integrator'] = integrator.get('type')
 
-            loaded_mesh = trimesh.load(mesh_path, force='mesh', process=False)
+    sampler = root.find('sampler')
+    if sampler is not None:
+        info['sample_count'] = int(parse_properties(sampler).get('sampleCount', 128))
 
-            transform_elem = mesh_elem.find('transform')
-            if transform_elem is not None:
-                M = self.parse_transform(transform_elem)
-                loaded_mesh.apply_transform(M)
-
-            trimesh.repair.fix_winding(loaded_mesh)
-
-            bsdf = self.parse_bsdf(mesh_elem.find('bsdf') or mesh_elem.find('ref'))
-
-            tex_idx = -1
-            if getattr(bsdf, 'texture_path', None):
-                tex_path = os.path.join(base_dir, bsdf.texture_path)
-                if os.path.exists(tex_path):
-                    from PIL import Image
-                    img = Image.open(tex_path).convert('RGB')
-                    tex_tensor = torch.from_numpy(np.array(img)).float() / 255.0
-                    tex_tensor = tex_tensor.to(self.device)
-                    tex_tensor.requires_grad_(True)
-                    tex_idx = scene.add_texture(tex_tensor)
-                else:
-                    print(f"Warning: Texture file {tex_path} not found.")
-
-            normal_idx = -1
-            if getattr(bsdf, 'normal_path', None):
-                nmap_path = os.path.join(base_dir, bsdf.normal_path)
-                if os.path.exists(nmap_path):
-                    from PIL import Image
-                    img = Image.open(nmap_path).convert('RGB')
-                    nmap_tensor = torch.from_numpy(np.array(img)).float() / 255.0
-                    nmap_tensor = nmap_tensor.to(self.device)
-                    nmap_tensor.requires_grad_(True)
-                    normal_idx = scene.add_normal_map(nmap_tensor)
-                else:
-                    print(f"Warning: Normal map file {nmap_path} not found.")
-
-            emitter_elem = mesh_elem.find('emitter')
-            radiance = self.parse_color(emitter_elem, [10.0, 10.0, 10.0]) if emitter_elem is not None else None
-
-            geo, mat = self._mesh_to_tensors(loaded_mesh, bsdf, radiance, tex_idx, normal_idx)
-            scene.add_mesh(geo, mat, mesh_id=mesh_id)
-
-        scene.build()
-        return scene, camera, scene_info
+    return info
 
 
 def load_scene_from_xml(xml_path, device='cuda', override_res=None):
-    return XMLSceneParser(device=device).load(xml_path, override_res=override_res)
+    """Returns the scene, the camera and an info dictionary."""
+    device = torch.device(device if torch.cuda.is_available() else 'cpu')
+    folder = os.path.dirname(os.path.abspath(xml_path))
+    root = ET.parse(xml_path).getroot()
+
+    shared_bsdfs = {}
+    for bsdf in root.findall('bsdf'):
+        shared_bsdfs[bsdf.get('id')] = bsdf
+
+    scene = Scene()
+    for elem in root.findall('mesh') + root.findall('shape'):
+        name = elem.get('id') or elem.get('name')
+        scene.add_mesh(parse_mesh(elem, shared_bsdfs, folder, device), name)
+
+    camera_elem = root.find('camera')
+    if camera_elem is None:
+        camera_elem = root.find('sensor')
+    camera = parse_camera(camera_elem, override_res, device)
+
+    return scene, camera, parse_info(root)

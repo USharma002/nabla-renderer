@@ -1,93 +1,118 @@
+from dataclasses import dataclass
+
+import numpy as np
 import torch
 
-from .utils import normalize
+from .bsdf import BSDFType
+from .utils import dot, normalize
 
-# Proxy to edit mesh attributes in a scene. 
-# This is a convenience class to allow users to modify mesh attributes without directly accessing the underlying data structures.
-class MeshProxy:
-    GEO_ATTRS = {"v0", "v1", "v2", "n0", "n1", "n2", "uv0", "uv1", "uv2", "tan", "bitan"}
-    MAT_ATTRS = {"albedo", "emission", "bsdf_type", "roughness", "ior", "tex_idx", "normal_idx"}
 
-    def __init__(self, scene, mesh_id, part_idx):
-        object.__setattr__(self, "_scene", scene)
-        object.__setattr__(self, "id", mesh_id)
-        object.__setattr__(self, "part_idx", part_idx)
+@dataclass
+class Mesh:
+    """
+    A triangle mesh with F triangles, V vertices and P positions.
+
+    Vertices at the same place share one position, even if their normals or texture
+    coordinates differ. Materials hold one value per mesh, or one per triangle.
+    """
+
+    faces: torch.Tensor           # (F, 3) vertex indices
+    positions: torch.Tensor       # (P, 3)
+    position_index: torch.Tensor  # (V,)   position of each vertex
+    normals: torch.Tensor | None  # (V, 3) None: compute them from the positions
+    texcoords: torch.Tensor       # (V, 2)
+
+    albedo: torch.Tensor          # (3,) or (F, 3)
+    emission: torch.Tensor        # (3,) or (F, 3)
+    roughness: torch.Tensor       # (1,) or (F, 1)
+    ior: torch.Tensor             # (1,) or (F, 1)
+    bsdf_type: BSDFType = BSDFType.DIFFUSE
+
+    texture: torch.Tensor | None = None     # (H, W, 3)
+    normal_map: torch.Tensor | None = None  # (H, W, 3)
+
+    @classmethod
+    def from_trimesh(cls, mesh, device, albedo=(0.8, 0.8, 0.8), emission=(0.0, 0.0, 0.0),
+                     roughness=1.0, ior=1.5, **kwargs):
+        def to_tensor(x):
+            return torch.as_tensor(x, dtype=torch.float32, device=device)
+
+        vertices = np.array(mesh.vertices, dtype=np.float32)
+        positions, position_index = merge_duplicates(vertices)
+
+        texcoords = getattr(mesh.visual, "uv", None)
+        if texcoords is None or len(texcoords) == 0:
+            texcoords = np.zeros((len(vertices), 2))
+
+        return cls(
+            faces=torch.as_tensor(mesh.faces.copy(), dtype=torch.long, device=device),
+            positions=to_tensor(positions),
+            position_index=torch.as_tensor(position_index, device=device),
+            normals=to_tensor(mesh.vertex_normals.copy()),
+            texcoords=to_tensor(texcoords),
+            albedo=to_tensor(albedo),
+            emission=to_tensor(emission),
+            roughness=to_tensor([roughness]),
+            ior=to_tensor([ior]),
+            **kwargs,
+        )
 
     @property
-    def _part(self):
-        return self._scene._parts[self.part_idx]
+    def triangles(self) -> torch.Tensor:
+        """Positions of the triangle corners, (F, 3, 3)."""
+        return self.positions[self.position_index[self.faces]]
 
-    def __getattr__(self, name):
-        geo, mat, _ = self._part
+    @property
+    def corner_normals(self) -> torch.Tensor:
+        """Normals of the triangle corners, (F, 3, 3)."""
+        if self.normals is not None:
+            return self.normals[self.faces]
 
-        if name in self.GEO_ATTRS:
-            return getattr(geo, name)
-        if name in self.MAT_ATTRS:
-            return getattr(mat, name)
+        normals = vertex_normals(self.triangles, self.faces, len(self.position_index))
+        return normals[self.faces]
 
-        raise AttributeError(name)
+    @property
+    def corner_texcoords(self) -> torch.Tensor:
+        """Texture coordinates of the triangle corners, (F, 3, 2)."""
+        return self.texcoords[self.faces]
 
-    def __setattr__(self, name, value):
-        geo, mat, _ = self._part
+    def translate(self, offset):
+        offset = torch.as_tensor(offset, dtype=torch.float32, device=self.positions.device)
+        self.positions = self.positions + offset
 
-        if name in self.GEO_ATTRS:
-            value = torch.as_tensor(value, dtype=torch.float32, device=geo.v0.device)
-            setattr(geo, name, value)
 
-            if name in {"v0", "v1", "v2"}:
-                if self._scene._mesh is not None:
-                    self._scene._mesh.invalidate_topology()
-                    self._scene._mesh.build_bvh()
-            return
+def merge_duplicates(points):
+    """Remove duplicate points. Returns the unique points and the index of each input point."""
+    _, first, index = np.unique(points, axis=0, return_index=True, return_inverse=True)
 
-        if name in self.MAT_ATTRS:
-            if name in {"bsdf_type", "tex_idx", "normal_idx"}:
-                dtype = torch.long
-            else:
-                dtype = torch.float32
+    # np.unique sorts the points, so restore their original order
+    order = np.argsort(first)
+    new_index = np.argsort(order)
 
-            tensor_val = torch.as_tensor(value, dtype=dtype, device=mat.albedo.device)
-            target_tensor = getattr(mat, name)
-            if target_tensor.ndim == 2 and tensor_val.ndim == 1:
-                tensor_val = tensor_val.unsqueeze(0).expand_as(target_tensor).contiguous()
-            elif target_tensor.ndim == 1 and tensor_val.ndim == 0:
-                tensor_val = tensor_val.expand_as(target_tensor).contiguous()
+    return points[first[order]], new_index[index.reshape(-1)]
 
-            setattr(mat, name, tensor_val)
-            return
 
-        object.__setattr__(self, name, value)
+def triangle_normals(triangles):
+    v0, v1, v2 = triangles.unbind(dim=1)
+    return normalize(torch.linalg.cross(v1 - v0, v2 - v0))
 
-    def translate(self, offset=(0.0, 0.0, 0.0)):
-        geo, _, _ = self._part
-        offset = torch.as_tensor(offset, dtype=torch.float32, device=geo.v0.device)
 
-        geo.v0 = geo.v0 + offset
-        geo.v1 = geo.v1 + offset
-        geo.v2 = geo.v2 + offset
+def vertex_normals(triangles, faces, num_vertices):
+    """Average the normals of the triangles around each vertex, weighted by their angle."""
+    to_next = triangles.roll(-1, dims=1) - triangles
+    to_previous = triangles.roll(1, dims=1) - triangles
 
-        if self._scene._mesh is not None:
-            self._scene._mesh.invalidate_topology()
-            self._scene._mesh.build_bvh()
+    cos_angle = dot(normalize(to_next), normalize(to_previous))
+    angle = torch.acos(cos_angle.clamp(-1.0 + 1e-6, 1.0 - 1e-6))
 
-    def apply_transform(self, matrix):
-        geo, _, _ = self._part
-        matrix = torch.as_tensor(matrix, dtype=torch.float32, device=geo.v0.device)
+    # Triangles without area have no meaningful normal
+    area = torch.linalg.cross(to_next[:, 0], to_previous[:, 0]).norm(dim=-1)
+    longest_edge2 = dot(to_next, to_next)[..., 0].amax(dim=-1)
+    has_area = area > 1e-5 * longest_edge2
 
-        R, t = matrix[:3, :3], matrix[:3, 3]
+    weighted = angle * triangle_normals(triangles)[:, None]
+    weighted = torch.where(has_area[:, None, None], weighted, 0.0)
 
-        geo.v0 = geo.v0 @ R.T + t
-        geo.v1 = geo.v1 @ R.T + t
-        geo.v2 = geo.v2 @ R.T + t
-
-        normal_matrix = torch.linalg.inv(R).T
-        geo.n0 = normalize(geo.n0 @ normal_matrix.T)
-        geo.n1 = normalize(geo.n1 @ normal_matrix.T)
-        geo.n2 = normalize(geo.n2 @ normal_matrix.T)
-
-        geo.tan = normalize(geo.tan @ R.T)
-        geo.bitan = normalize(geo.bitan @ R.T)
-
-        if self._scene._mesh is not None:
-            self._scene._mesh.invalidate_topology()
-            self._scene._mesh.build_bvh()
+    normals = torch.zeros(num_vertices, 3, device=triangles.device)
+    normals = normals.index_add(0, faces.flatten(), weighted.reshape(-1, 3))
+    return normalize(normals)

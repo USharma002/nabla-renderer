@@ -5,9 +5,8 @@ from diff_render import load_scene_from_xml, PathTracer
 scene, camera, info = load_scene_from_xml("scenes/teapot/teapot.xml", device="cuda", override_res=256)
 
 # Enable gradients for scene parameters (e.g. albedo, roughness, geometry)
-mesh = scene.get_mesh("teapot")
-teapot_albedo = mesh.albedo.detach().clone().requires_grad_(True)
-mesh.albedo = teapot_albedo
+params = scene.parameters()
+[teapot_albedo] = params.optimize(["teapot.albedo"])
 
 # Initialize path tracer and define target image
 integrator = PathTracer(max_depth=5, num_samples=128)

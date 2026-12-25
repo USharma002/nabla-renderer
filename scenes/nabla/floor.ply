@@ -1,0 +1,21 @@
+ply
+format ascii 1.0
+comment Generated Nabla 3D Mesh
+element vertex 6
+property float x
+property float y
+property float z
+property float nx
+property float ny
+property float nz
+element face 2
+property list uchar int vertex_indices
+end_header
+-30.000000 -1.300000 30.000000 -0.000000 1.000000 0.000000
+30.000000 -1.300000 30.000000 -0.000000 1.000000 0.000000
+30.000000 -1.300000 -30.000000 -0.000000 1.000000 0.000000
+-30.000000 -1.300000 30.000000 0.000000 1.000000 0.000000
+30.000000 -1.300000 -30.000000 0.000000 1.000000 0.000000
+-30.000000 -1.300000 -30.000000 0.000000 1.000000 0.000000
+3 0 1 2
+3 3 4 5

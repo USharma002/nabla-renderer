@@ -1,286 +1,214 @@
 import math
 
 import torch
-from tqdm.auto import tqdm
 
 from .camera import Camera
+from .mesh import triangle_normals, vertex_normals
 from .path import PathTracer
 from .ray import Ray
 from .scene import Scene
-from .utils import normalize
-from .vmf import vmf_sample
+from .utils import dot, normalize
+from .vmf import vmf_normalization, vmf_sample
 
 
-def boundary_test(normal: torch.Tensor, ray_dir: torch.Tensor,
-                  beta: float = 0.01) -> torch.Tensor:
-    # Nonlinear vertex boundary test from Bangaru et al. Appendix A.
-    cosine_sq = (normal * ray_dir).sum(dim=-1, keepdim=True).square()
-    return cosine_sq / (1.0 - (1.0 - beta) * (1.0 - cosine_sq))
+class BoundaryTest:
+    """
+    Boundary test B: 0 on silhouettes, positive elsewhere.
 
+    Uses the distance to silhouette edges instead of the paper's per-vertex test, which is
+    0 everywhere on a simple quad.
+    """
 
-def mesh_boundary_test(scene: Scene, si, ray_dir: torch.Tensor,
-                       beta: float = 0.01) -> torch.Tensor:
-    # Gathers per-vertex boundary values and blends them over the triangle
-    prim_index = si.prim_index
-    mesh = scene._mesh
+    @torch.no_grad()
+    def __init__(self, scene: Scene):
+        triangles = scene.gather("triangles")
+        self.face_normals = triangle_normals(triangles)
 
-    vertex_normals = mesh.boundary_vertex_normals(prim_index.clamp(min=0))
-    
-    values = boundary_test(vertex_normals, ray_dir.unsqueeze(-2), beta)
-    values = torch.where(
-        mesh.silhouette_vertices(prim_index, ray_dir).unsqueeze(-1),
-        torch.zeros_like(values),
-        values,
-    )
-    values = (si.uv.unsqueeze(-1) * values).sum(dim=-2)
-    
-    return torch.where(si.is_valid(), values, torch.ones_like(values))
+        # Number the positions across all meshes
+        faces = []
+        num_positions = 0
 
+        for mesh in scene.meshes.values():
+            mesh_faces = mesh.position_index[mesh.faces]
+            faces.append(mesh_faces + num_positions)
+            num_positions += len(mesh.positions)
 
-def direct_warp(si, direction: torch.Tensor,
-                origin: torch.Tensor | None = None) -> torch.Tensor:
-    # Direct warp from relative surface motion (Eq. 6) following the Errata.
-    # The Errata specifies treating the numerator and denominator as matrices
+        faces = torch.cat(faces)
 
-    relative_position = si.motion_p if origin is None else si.motion_p - origin
-    relative_motion = relative_position - relative_position.detach()
-    tiny = torch.finfo(si.t.dtype).tiny
-    
-    # Project relative_motion onto the tangent space of direction (omega)
-    # V = (1 / t) * (relative_motion - direction * dot(direction, relative_motion))
-    dot_product = (direction * relative_motion).sum(dim=-1, keepdim=True)
-    projected_motion = relative_motion - direction * dot_product
-    
-    return projected_motion / si.t.unsqueeze(-1).clamp_min(tiny)
+        self.neighbors = self._find_neighbors(faces, num_positions)
+        self.corner_normals = vertex_normals(triangles, faces, num_positions)[faces]
 
+    @staticmethod
+    def _find_neighbors(faces, num_positions):
+        """Triangle on the other side of each edge (01, 12, 20), or -1."""
+        # Give both directions of an edge the same id
+        start = faces.flatten()
+        end = faces.roll(-1, dims=1).flatten()
+        edge_id = torch.minimum(start, end) * num_positions + torch.maximum(start, end)
 
-def _normalized_warp(weights: torch.Tensor, dweights: torch.Tensor,
-                     direct_warps: torch.Tensor):
-    # Normalized warp estimator from Algorithm 2.
-    z = weights.sum(dim=0, keepdim=True)
-    dz = dweights.sum(dim=0, keepdim=True)
-    
-    weighted_v = (weights * direct_warps).sum(dim=0, keepdim=True)
-    warp = weighted_v / z
-    
-    divergence = (
-        (dweights * direct_warps).sum(dim=-1, keepdim=True).sum(dim=0, keepdim=True) / z
-        - (weighted_v * dz).sum(dim=-1, keepdim=True) / z.square()
-    )
-    
-    return warp.squeeze(0), divergence.squeeze(0)
+        # Sort, so that the two triangles of an edge are next to each other
+        edge_id, order = edge_id.sort()
+        is_shared = edge_id[:-1] == edge_id[1:]
+        first = order[:-1][is_shared]
+        second = order[1:][is_shared]
 
+        neighbors = torch.full_like(order, -1)
+        neighbors[first] = second // 3
+        neighbors[second] = first // 3
+        return neighbors.reshape(-1, 3)
 
-def _geometric_count(probability: float, device: torch.device) -> int:
-    # Sample N >= 1 from the geometric distribution.
-    if probability == 1.0:
-        return 1
+    def __call__(self, si, direction):
+        barycentric = si.barycentric.detach().clamp(min=0.0)
 
-    u = torch.rand((), device=device).item()
-    return int(math.floor(math.log1p(-u) / math.log1p(-probability))) + 1
+        # An edge is a silhouette if it is open, or if its triangles face opposite ways
+        neighbors = self.neighbors[si.triangle]
+        neighbor_normals = self.face_normals[neighbors]
+        side = dot(self.face_normals[si.triangle], direction) >= 0.0
+        neighbor_side = dot(neighbor_normals, direction[..., None, :])[..., 0] >= 0.0
+        is_silhouette = (neighbors < 0) | (side != neighbor_side)
 
+        # The distance to an edge is the barycentric coordinate of the opposite corner
+        edge_distance = barycentric.roll(-2, dims=-1)
+        edge_distance = torch.where(is_silhouette, edge_distance, 1.0)
+        edge_distance = edge_distance.amin(dim=-1, keepdim=True)
 
-def _spherical_probe_stacks(scene: Scene, origin: torch.Tensor,
-                             center_dir: torch.Tensor, num_probes: int,
-                             kappa: float, beta: float):
-    # Builds the weight, d-weight, and direct-warp stacks using vMF sampling.
-    # Fully vectorized to avoid loops and explicit stacks/unstacks.
-    center = normalize(center_dir.detach())
-    kappa_t = torch.as_tensor(kappa, device=origin.device, dtype=origin.dtype)
-    vmf_norm = kappa_t / (2.0 * torch.pi * (-torch.expm1(-2.0 * kappa_t)))
+        # Curved surfaces approach the silhouette where they turn away from the viewer
+        corner_normals = self.corner_normals[si.triangle]
+        normal = normalize((barycentric[..., None] * corner_normals).sum(dim=-2))
+        cos_theta = dot(normal, direction)
 
-    expanded_center = center.unsqueeze(0).expand(num_probes, *([-1] * center.ndim))
-    expanded_origin = origin.unsqueeze(0).expand(num_probes, *([-1] * origin.ndim))
-
-    direction = vmf_sample(expanded_center, kappa=kappa_t)
-    si = scene.intersect(Ray(expanded_origin.detach(), direction))
-
-    boundary = mesh_boundary_test(scene, si, direction, beta)
-
-    exponent = kappa_t * (1.0 - (expanded_center * direction).sum(dim=-1, keepdim=True))
-    exp_distance = torch.exp(exponent)
-    denominator = exp_distance - 1.0 + boundary
-    pdf = vmf_norm / exp_distance
-
-    weights = 1.0 / (denominator * pdf)
-    tangent_direction = direction - expanded_center * (expanded_center * direction).sum(dim=-1, keepdim=True)
-
-    dweights = (
-        kappa_t * exp_distance * tangent_direction /
-        (denominator.square() * pdf)
-    )
-
-    direct = direct_warp(si, direction, expanded_origin)
-    direct_warps = torch.where(si.is_valid(), direct, torch.zeros_like(direct))
-
-    return weights, dweights, direct_warps
-
-
-def estimate_warp_consistent(scene: Scene, origin: torch.Tensor,
-                              center_dir: torch.Tensor, num_probes: int = 8,
-                              kappa: float = 1e4, beta: float = 0.01):
-    # Consistent (biased) warp estimator from Algorithm 2.
-    warp, divergence = _normalized_warp(
-        *_spherical_probe_stacks(scene, origin, center_dir, num_probes, kappa, beta)
-    )
-    return warp - warp.detach(), divergence - divergence.detach()
-
-
-def estimate_warp_unbiased(scene: Scene, origin: torch.Tensor,
-                           center_dir: torch.Tensor,
-                           rr_probability: float = 1.0 / 8.0,
-                           kappa: float = 1e4, beta: float = 0.01):
-    # Unbiased warp estimator using Russian-roulette termination (Algorithm 3).
-
-    count = _geometric_count(rr_probability, origin.device)
-    weights, dweights, direct_warps = _spherical_probe_stacks(
-        scene, origin, center_dir, count, kappa, beta
-    )
-
-    z = torch.cumsum(weights, dim=0)
-    dz = torch.cumsum(dweights, dim=0)
-    
-    inv_z = 1.0 / z
-    dZ_div_Z_sq = dz / z.square()
-    
-    previous_inv_z = torch.cat([torch.zeros_like(inv_z[:1]), inv_z[:-1]], dim=0)
-    previous_dZ_div_Z_sq = torch.cat([torch.zeros_like(dZ_div_Z_sq[:1]), dZ_div_Z_sq[:-1]], dim=0)
-    
-    # T_i estimates 1/Z_infty.
-    T_i = inv_z - previous_inv_z
-
-    dT_i = -dZ_div_Z_sq + previous_dZ_div_Z_sq
-    
-    i_indices = torch.arange(count, device=weights.device, dtype=weights.dtype)
-    survival = (1.0 - rr_probability) ** i_indices
-    survival = survival.view(-1, *([1] * (weights.ndim - 1)))
-    
-    inv_z_hat = (T_i / survival).sum(dim=0)
-    grad_inv_z_hat = (dT_i / survival).sum(dim=0)
-
-    weighted_v = (weights * direct_warps).sum(dim=0)
-    
-    # The true unbiased estimator for the warp must use the RR-estimated 1/Z (inv_z_hat).
-    warp = weighted_v * inv_z_hat
-    
-    # By the product rule: d(U * V) = dU * V + U * dV.
-    divergence = (
-        (dweights * direct_warps).sum(dim=-1, keepdim=True).sum(dim=0) * inv_z_hat
-        + (weights * (direct_warps * grad_inv_z_hat).sum(dim=-1, keepdim=True)).sum(dim=0)
-    )
-    
-    return warp - warp.detach(), divergence - divergence.detach()
-
-
-def estimate_warp(scene: Scene, origin: torch.Tensor, center_dir: torch.Tensor,
-                  num_probes: int = 8, kappa: float = 1e4, beta: float = 0.01,
-                  unbiased: bool = False, rr_probability: float = 1.0 / 8.0):
-    if unbiased:
-        return estimate_warp_unbiased(scene, origin, center_dir, rr_probability, kappa, beta)
-    return estimate_warp_consistent(scene, origin, center_dir, num_probes, kappa, beta)
-
-
-def trace_warp_path(scene: Scene, camera: Camera, *, max_depth: int,
-                    num_probes: int, kappa: float, beta: float,
-                    pixel_filter_sigma: float, unbiased: bool,
-                    rr_probability: float) -> torch.Tensor:
-    # Primary sample through the pixel reconstruction filter
-    primary_ray = camera.sample_gaussian(sigma=pixel_filter_sigma, truncation=4.0)
-
-    primary_warp, primary_divergence = estimate_warp(
-        scene, primary_ray.origins, primary_ray.dirs,
-        num_probes, kappa, beta, unbiased, rr_probability,
-    )
-    ray = Ray(primary_ray.origins, normalize(primary_ray.dirs + primary_warp))
-
-    β = torch.ones_like(ray.origins) * (1.0 + primary_divergence)
-    L = torch.zeros_like(ray.origins)
-
-    for _ in range(max_depth):
-        si = scene.intersect(ray)
-
-        # Direct emission from light sources
-        Le = β * si.emission
-        L = L + torch.where(si.is_valid(), Le, torch.zeros_like(L))
-
-        wo = -ray.dirs
-
-        bsdf_wi, bsdf_value, bsdf_pdf = si.bsdf.sample(wo.detach(), si.n.detach())
-        bsdf_wi, bsdf_pdf = bsdf_wi.detach(), bsdf_pdf.detach()
-
-        origins = si.spawn_ray(bsdf_wi).origins
-        warp, divergence = estimate_warp(
-            scene, origins, bsdf_wi,
-            num_probes, kappa, beta, unbiased, rr_probability,
-        )
-
-        warped_wi = normalize(bsdf_wi + warp)
-        f_s = si.bsdf.eval(wo, si.n, warped_wi)
-
-        # For Dirac BSDFs, eval() is 0.0; use exact sample direction and live weight
-        warped_wi = torch.where(si.bsdf.is_dirac, bsdf_wi, warped_wi)
-        f_s = torch.where(si.bsdf.is_dirac, bsdf_value, f_s)
-        divergence = torch.where(si.bsdf.is_dirac, torch.zeros_like(divergence), divergence)
-
-        # Update the path throughput and spawn the next ray.
-        β = torch.where(
-            si.is_valid() & (bsdf_pdf > 0.0),
-            β * f_s * (1.0 + divergence) / bsdf_pdf,
-            torch.zeros_like(β),
-        )
-        ray = si.spawn_ray(warped_wi)
-
-    return L
+        B = edge_distance * cos_theta ** 2
+        return torch.where(si.is_valid(), B, 1.0)
 
 
 class WarpPathTracer(PathTracer):
-    # Warped-area path tracer using Bangaru et al. (2020)
-    def __init__(self, max_depth: int = 5, num_samples: int = 128,
-                 num_probes: int = 8, kappa: float = 1e4,
-                 beta: float = 0.01, pixel_filter_sigma: float = 0.5,
-                 unbiased: bool = False, rr_probability: float = 1.0 / 8.0):
-        super().__init__(max_depth=max_depth, num_samples=num_samples)
+    """
+    Warped-area sampling (Bangaru et al. 2020).
 
+    The paper uses falloff=1, but falloff=3 is more accurate on triangle meshes.
+    """
+
+    def __init__(self, max_depth=5, num_samples=128, num_probes=8, kappa=1e4,
+                 falloff=3.0, pixel_filter_sigma=0.5, unbiased=False, rr_probability=1.0 / 8.0):
+        super().__init__(max_depth, num_samples)
         self.num_probes = num_probes
         self.kappa = kappa
-        self.beta = beta
-
+        self.falloff = falloff
         self.pixel_filter_sigma = pixel_filter_sigma
         self.unbiased = unbiased
         self.rr_probability = rr_probability
 
-    def trace_path(self, scene: Scene, camera: Camera) -> torch.Tensor:
-        return trace_warp_path(
-            scene, camera,
-            max_depth=self.max_depth,
-            num_probes=self.num_probes,
-            kappa=self.kappa,
-            beta=self.beta,
-            pixel_filter_sigma=self.pixel_filter_sigma,
-            unbiased=self.unbiased,
-            rr_probability=self.rr_probability,
-        )
+    def trace_probes(self, scene, boundary, ray, num_probes):
+        """Trace rays around `ray`. Returns their weights w, dw and the scene motion V."""
+        center = ray.dirs.detach().expand(num_probes, *ray.dirs.shape)
+        origin = ray.origins.expand_as(center)
+        direction = vmf_sample(center, self.kappa)
+        si = scene.intersect(Ray(origin.detach(), direction))
 
-    def sample(self, scene: Scene, camera: Camera):
-        accum_L = torch.zeros_like(camera.origins)
-        for _ in tqdm(range(self.num_samples), desc="WarpPathTracer"):
-            accum_L = accum_L + self.trace_path(scene, camera)
-        return accum_L / self.num_samples
+        # 1 - cos(theta), in a form that is accurate for small angles
+        offset = direction - center
+        one_minus_cos = dot(offset, offset) / 2.0
+        exp = torch.exp(self.kappa * one_minus_cos)
+        pdf = vmf_normalization(self.kappa) / exp
 
-    def sample_jvp(self, scene_fn, tx_in: torch.Tensor, v_in: torch.Tensor, camera: Camera, seed: int = 42) -> torch.Tensor:
-        """Computes per-pixel JVP (dI/dtheta * v) sample-by-sample for Warp path tracer."""
-        torch.manual_seed(seed)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(seed)
+        # Weights w = 1 / (D + B)^falloff
+        D = torch.expm1(self.kappa * one_minus_cos)
+        B = boundary(si, direction)
+        denom = (D + B).clamp(min=1e-4)
+        w = denom ** -self.falloff / pdf
 
-        accum_jvp = torch.zeros_like(camera.origins)
+        # Derivative of the weights with respect to the ray direction
+        tangent = direction - center * dot(center, direction)
+        dw = self.falloff * self.kappa * exp * tangent * denom ** (-self.falloff - 1.0) / pdf
 
-        for _ in tqdm(range(self.num_samples), desc="WarpPathTracer (JVP)"):
-            def trace_fn(t_val):
-                sc = scene_fn(t_val)
-                return self.trace_path(sc, camera)
+        # Change of the direction towards the hit point, Eq. (6)
+        motion = si.motion_p - origin
+        motion = motion - motion.detach()
+        V = (motion - direction * dot(direction, motion)) / si.t.detach()
+        V = torch.where(si.is_valid(), V, 0.0)
 
-            _, jvp_sample = torch.autograd.functional.jvp(trace_fn, (tx_in,), (v_in,))
-            accum_jvp = accum_jvp + jvp_sample
+        return w, dw, V
 
-        return accum_jvp / self.num_samples
+    def sample_num_probes(self):
+        """Choose the number of probes with Russian roulette."""
+        u = torch.rand(()).item()
+        return int(math.log1p(-u) / math.log1p(-self.rr_probability)) + 1
+
+    def debias(self, estimates):
+        """Telescoping sum over estimates with an increasing number of probes."""
+        num_probes = len(estimates)
+        index = torch.arange(num_probes, device=estimates.device)
+        survival = (1.0 - self.rr_probability) ** index
+        survival = survival.reshape(-1, *[1] * (estimates.ndim - 1))
+
+        zero = torch.zeros_like(estimates[:1])
+        differences = torch.diff(estimates, dim=0, prepend=zero)
+        return (differences / survival).sum(0)
+
+    def estimate_warp(self, scene, boundary, ray):
+        """Warp of the ray direction and its divergence. Both are 0, but have gradients."""
+        if self.unbiased:
+            num_probes = self.sample_num_probes()
+        else:
+            num_probes = self.num_probes
+
+        w, dw, V = self.trace_probes(scene, boundary, ray, num_probes)
+
+        # Normalization 1 / Z and its derivative
+        if self.unbiased:
+            Z = w.cumsum(0)
+            dZ = dw.cumsum(0)
+            inv_Z = self.debias(1.0 / Z)
+            d_inv_Z = self.debias(-dZ / Z ** 2)
+        else:
+            Z = w.sum(0)
+            dZ = dw.sum(0)
+            inv_Z = 1.0 / Z
+            d_inv_Z = -dZ / Z ** 2
+
+        weighted_V = (w * V).sum(0)
+        warp = weighted_V * inv_Z
+        divergence = dot(dw, V).sum(0) * inv_Z + dot(weighted_V, d_inv_Z)
+        return warp, divergence
+
+    def sample_bsdf(self, scene, boundary, ray, si):
+        """Sample the BSDF and warp the sampled direction."""
+        wo = -ray.dirs
+        wi, bsdf_value, bsdf_pdf = si.bsdf.sample(wo, si.n)
+
+        warp, divergence = self.estimate_warp(scene, boundary, si.spawn_ray(wi))
+        warped_wi = normalize(wi + warp)
+        warped_value = si.bsdf.eval(wo, si.n, warped_wi) * (1.0 + divergence)
+
+        # Glass is not warped
+        wi = torch.where(si.bsdf.is_dirac, wi, warped_wi)
+        bsdf_value = torch.where(si.bsdf.is_dirac, bsdf_value, warped_value)
+        return wi, bsdf_value, bsdf_pdf
+
+    def trace_path(self, scene: Scene, camera: Camera):
+        boundary = BoundaryTest(scene)
+
+        # Warp the camera ray
+        ray = camera.sample_gaussian(self.pixel_filter_sigma)
+        warp, divergence = self.estimate_warp(scene, boundary, ray)
+        ray = Ray(ray.origins, normalize(ray.dirs + warp))
+
+        L = torch.zeros_like(ray.dirs)
+        filter_weight = camera.gaussian_filter_weight(ray.dirs, self.pixel_filter_sigma)
+        β = (1.0 + divergence) * filter_weight
+
+        for _ in range(self.max_depth):
+            si = scene.intersect(ray)
+
+            # Direct emission from light sources
+            Le = β * si.emission
+            L = L + torch.where(si.is_valid(), Le, 0.0)
+
+            # Sample BSDF to get new ray direction and update throughput
+            wi, bsdf_value, bsdf_pdf = self.sample_bsdf(scene, boundary, ray, si)
+            β = β * si.path_weight(bsdf_value, bsdf_pdf)
+
+            # Update ray for next bounce
+            ray = si.spawn_ray(wi)
+
+        return L

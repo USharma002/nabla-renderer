@@ -1,41 +1,38 @@
+from dataclasses import dataclass
+
 import torch
+
+from .bsdf import BSDF
 from .ray import Ray
+from .utils import dot
 
+
+@dataclass
 class SurfaceInteraction:
-    """Surface intersection data."""
-    
-    def __init__(self, t: torch.Tensor, p: torch.Tensor, n: torch.Tensor, 
-                 emission: torch.Tensor = None, bsdf=None,
-                 motion_pos: torch.Tensor = None, shape: torch.Tensor = None,
-                 prim_index: torch.Tensor = None, uv: torch.Tensor = None,
-                 geometric_normal: torch.Tensor = None):
-        
-        self.t = t                  # distance along the ray to the intersection point
-        self.n = n                  # surface normal at the intersection point                    
-        self.p = p                  # intersection point in world coordinates
-        self.bsdf = bsdf            # bsdf of the surface
-        self.uv = uv
-        self.geometric_n = geometric_normal if geometric_normal is not None else n
+    """What each ray hit. The fields are meaningless for rays that missed."""
 
-        self.emission = emission if emission is not None else torch.zeros_like(p)
-        self.motion_p = motion_pos if motion_pos is not None else p
-        
-        self.shape = shape if shape is not None else torch.full_like(t, -1, dtype=torch.long)
-        self.prim_index = prim_index if prim_index is not None else torch.full_like(t, -1, dtype=torch.long)
+    valid: torch.Tensor        # (..., 1) whether the ray hit anything
+    t: torch.Tensor            # (..., 1) distance along the ray
+    p: torch.Tensor            # (..., 3) hit point
+    motion_p: torch.Tensor     # (..., 3) hit point that moves along with the surface
+    n: torch.Tensor            # (..., 3) shading normal
+    geometric_n: torch.Tensor  # (..., 3) triangle normal
+    barycentric: torch.Tensor  # (..., 3)
+    triangle: torch.Tensor     # (...)    triangle index
+    mesh: torch.Tensor         # (..., 1) mesh index
+    emission: torch.Tensor     # (..., 3)
+    bsdf: BSDF
 
     def is_valid(self) -> torch.Tensor:
-        """Check if intersection is within valid range."""
-        return ((self.t < 1e5) & (self.t > 0)).unsqueeze(-1)
+        return self.valid
 
-    def oriented_n(self, ray_dir: torch.Tensor) -> torch.Tensor:
-        return torch.where((self.n * ray_dir).sum(-1, keepdim=True) > 0.0, -self.n, self.n)
+    def path_weight(self, f, pdf) -> torch.Tensor:
+        """Throughput factor f / pdf, or 0 where the path ends."""
+        alive = self.valid & (pdf > 1e-8)
+        return torch.where(alive, f / pdf.clamp(min=1e-8), 0.0)
 
-    def spawn_ray(self, direction: torch.Tensor, eps: float = 1e-3) -> "Ray":
-        """Spawn a new ray from the surface, offset along the normal towards the outgoing direction."""
-        normal = torch.where(
-            (direction * self.geometric_n).sum(-1, keepdim=True) >= 0.0,
-            self.geometric_n,
-            -self.geometric_n,
-        )
-        origin = self.p + eps * normal
+    def spawn_ray(self, direction: torch.Tensor, eps: float = 1e-3) -> Ray:
+        """Ray that leaves the surface, with a small offset to avoid hitting it again."""
+        side = torch.where(dot(direction, self.geometric_n) >= 0.0, 1.0, -1.0)
+        origin = self.p + eps * side * self.geometric_n
         return Ray(origin, direction)

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="metal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#6aa5ff"/>
+      <stop offset="1" stop-color="#2352b8"/>
+    </linearGradient>
+  </defs>
+  <path d="M4 10 H96 L50 94 Z M27 24 H73 L50 66 Z" fill="url(#metal)" fill-rule="evenodd"/>
+</svg>

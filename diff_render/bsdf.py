@@ -1,398 +1,216 @@
-import math
 import enum
-import numpy as np
+import math
+
 import torch
 
 from .frame import Frame
-from .utils import normalize
+from .utils import dot, normalize
 
-# Enum for different types of BSDF
+
 class BSDFType(enum.IntEnum):
     DIFFUSE = 0
     METALLIC = 1
     DIELECTRIC = 2
 
-_HEMISPHERE_TABLES = {}
 
-def _hemisphere_table(kappa: float, size: int = 4097, order: int = 128) -> torch.Tensor:
-    key = (float(kappa), size, order)
-    
-    if key in _HEMISPHERE_TABLES:
-        return _HEMISPHERE_TABLES[key]
-
-    # Use Gauss-Legendre quadrature to compute the integral of the von Mises-Fisher distribution over the hemisphere
-    nodes, weights = np.polynomial.legendre.leggauss(order)
-    t = torch.from_numpy((nodes + 1.0) * 0.5)
-    quadrature_weights = torch.from_numpy(weights * 0.5)
-
-    # Compute the von Mises-Fisher distribution over the hemisphere
-    cos_alpha = torch.linspace(-1.0, 1.0, size, dtype=torch.float64).unsqueeze(-1)
-    sin_alpha = torch.sqrt(torch.clamp(1.0 - cos_alpha ** 2, min=0.0))
-    sin_theta = torch.sqrt(torch.clamp(1.0 - t ** 2, min=0.0)).unsqueeze(0)
-    t = t.unsqueeze(0)
-
-    # Compute the integrand for the von Mises-Fisher distribution
-    bessel_arg = kappa * sin_alpha * sin_theta
-    exponent = kappa * (cos_alpha * t - 1.0) + bessel_arg.abs()
-    integrand = torch.exp(exponent) * torch.special.i0e(bessel_arg)
-
-    # Compute the normalization constant for the von Mises-Fisher distribution
-    norm = kappa / (2.0 * math.pi * -math.expm1(-2.0 * kappa))
-    table = 2.0 * math.pi * norm * (integrand * quadrature_weights).sum(-1)
-    table[size // 2] = 0.5
-
-    # Store the computed table in the cache and return it
-    _HEMISPHERE_TABLES[key] = table
-    return table
+# The functions below work in the local frame, where the normal is the z axis.
+# All eval functions include the cosine term.
 
 
-def hemisphere_correction(normal: torch.Tensor, dir_sample: torch.Tensor, kappa: float = 1000.0) -> torch.Tensor:
-    table = _hemisphere_table(float(kappa)).to(normal.device, normal.dtype)
-    cos_theta = (normal * dir_sample).sum(-1, keepdim=True).clamp(-1.0, 1.0)
+# Diffuse (Lambertian)
 
-    position = (cos_theta + 1.0) * 0.5 * (table.shape[0] - 1)
-    lower = position.floor().long()
-    upper = (lower + 1).clamp(max=table.shape[0] - 1)
-    fraction = position - lower.to(position.dtype)
+def diffuse_sample(u):
+    """Sample the hemisphere uniformly."""
+    z = u[..., 0:1]
+    phi = 2.0 * math.pi * u[..., 1:2]
+    sin_theta = torch.sqrt(1.0 - z ** 2)
 
-    correction = table[lower] * (1.0 - fraction) + table[upper] * fraction
-    return correction.clamp(min=torch.finfo(normal.dtype).tiny, max=1.0)
+    x = sin_theta * torch.cos(phi)
+    y = sin_theta * torch.sin(phi)
+    return torch.cat((x, y, z), dim=-1)
 
 
-# Base class for Bidirectional Scattering Distribution Function (BSDF)
+def diffuse_eval(albedo, wi):
+    cos_theta = wi[..., 2:3].clamp(min=0.0)
+    return albedo / math.pi * cos_theta
+
+
+def diffuse_pdf(wi):
+    cos_theta = wi[..., 2:3]
+    return (cos_theta > 0.0) / (2.0 * math.pi)
+
+
+# Metallic (GGX microfacets)
+
+def ggx_alpha2(roughness):
+    alpha = (roughness ** 2).clamp(min=1e-4)
+    return alpha ** 2
+
+
+def ggx_ndf(h, alpha2):
+    """Distribution of microfacet normals h."""
+    sin2 = dot(h[..., :2], h[..., :2])
+    cos2 = h[..., 2:3] ** 2
+    return alpha2 / (math.pi * (cos2 * alpha2 + sin2) ** 2)
+
+
+def ggx_sample(wo, roughness, u):
+    """Sample a microfacet normal h and reflect wo about it."""
+    alpha2 = ggx_alpha2(roughness)
+    u1 = u[..., 0:1].clamp(1e-5, 1.0 - 1e-5)
+    phi = 2.0 * math.pi * u[..., 1:2]
+
+    denom = u1 * (alpha2 - 1.0) + 1.0
+    cos_theta = torch.sqrt((1.0 - u1) / denom)
+    sin_theta = torch.sqrt(alpha2 * u1 / denom)
+
+    x = sin_theta * torch.cos(phi)
+    y = sin_theta * torch.sin(phi)
+    h = torch.cat((x, y, cos_theta), dim=-1)
+
+    wi = 2.0 * dot(wo, h).clamp(min=0.0) * h - wo
+    return normalize(wi)
+
+
+def mask_below_horizon(wo, wi):
+    """Find pairs above the surface, and replace wi of the others to avoid NaN gradients."""
+    valid = (wo[..., 2:3] > 1e-5) & (wi[..., 2:3] > 1e-5)
+    normal = wi.new_tensor([0.0, 0.0, 1.0])
+    return valid, torch.where(valid, wi, normal)
+
+
+def ggx_eval(albedo, roughness, wo, wi):
+    valid, wi = mask_below_horizon(wo, wi)
+
+    alpha2 = ggx_alpha2(roughness)
+    cos_o = wo[..., 2:3].clamp(min=1e-5)
+    cos_i = wi[..., 2:3]
+    h = normalize(wo + wi)
+
+    # Normal distribution
+    D = ggx_ndf(h, alpha2)
+
+    # Fresnel (Schlick)
+    cos_d = dot(wo, h).clamp(0.0, 1.0)
+    F = albedo + (1.0 - albedo) * (1.0 - cos_d) ** 5
+
+    # Smith masking-shadowing, divided by 4 * cos_o * cos_i
+    lambda_o = cos_i * torch.sqrt(alpha2 + (1.0 - alpha2) * cos_o ** 2)
+    lambda_i = cos_o * torch.sqrt(alpha2 + (1.0 - alpha2) * cos_i ** 2)
+    V = 0.5 / (lambda_o + lambda_i)
+
+    return torch.where(valid, D * F * V * cos_i, 0.0)
+
+
+def ggx_pdf(roughness, wo, wi):
+    valid, wi = mask_below_horizon(wo, wi)
+
+    h = normalize(wo + wi)
+    cos_h = h[..., 2:3]
+    cos_d = dot(wo, h).clamp(min=1e-5)
+
+    pdf = ggx_ndf(h, ggx_alpha2(roughness)) * cos_h / (4.0 * cos_d)
+    return torch.where(valid, pdf, 0.0)
+
+
+# Dielectric (smooth glass)
+
+def dielectric_sample(albedo, ior, wo, u):
+    """Reflect or refract. Returns wi and the weight f / pdf."""
+    cos_o = wo[..., 2:3]
+    entering = cos_o > 0.0
+    side = torch.where(entering, 1.0, -1.0)
+    eta = torch.where(entering, 1.0 / ior, ior)
+
+    # Snell's law
+    cos_i = cos_o.abs()
+    sin2_t = eta ** 2 * (1.0 - cos_i ** 2)
+    total_reflection = sin2_t >= 1.0
+    cos_t = torch.sqrt(torch.where(total_reflection, 1.0, 1.0 - sin2_t))
+
+    # Fresnel (Schlick)
+    r0 = ((1.0 - ior) / (1.0 + ior)) ** 2
+    fresnel = r0 + (1.0 - r0) * (1.0 - cos_i) ** 5
+    fresnel = torch.where(total_reflection, 1.0, fresnel)
+
+    reflected = torch.cat((-wo[..., :2], cos_o), dim=-1)
+    refracted = torch.cat((-eta * wo[..., :2], -cos_t * side), dim=-1)
+    refracted = normalize(refracted)
+
+    # Choose one of the two. The weights are 1, but keep the gradient of the Fresnel term.
+    p_reflect = fresnel.detach()
+    reflect = u[..., 0:1] < p_reflect
+    reflect_weight = fresnel / p_reflect.clamp(min=1e-6)
+    refract_weight = (1.0 - fresnel) / (1.0 - p_reflect).clamp(min=1e-6)
+
+    wi = torch.where(reflect, reflected, refracted)
+    weight = torch.where(reflect, reflect_weight, refract_weight)
+    return wi, albedo * weight
+
+
 class BSDF:
-    def sample(self, wo: torch.Tensor, rand_uv: torch.Tensor = None):
-        """
-        Sample the direction wi given the local outgoing direction wo.
-        Returns the sampled local direction wi, the BSDF value f, and the PDF value p.
-        """
-        raise NotImplementedError
+    """BSDF of every hit point, for directions in world space."""
 
-    def eval(self, wo: torch.Tensor, wi: torch.Tensor):
-        """
-        Evaluate the BSDF value f given the local outgoing direction wo and incoming direction wi.
-        """
-        raise NotImplementedError
-
-    def pdf(self, wo: torch.Tensor, wi: torch.Tensor):
-        """
-        Evaluate the PDF value p given the local outgoing direction wo and incoming direction wi.
-        """
-        raise NotImplementedError
-
-
-class DiffuseBSDF(BSDF):
-    def __init__(self, albedo: torch.Tensor, device=None):
-        self.albedo = albedo
-        self.device = device
-
-    def sample(self, wo: torch.Tensor, rand_uv: torch.Tensor = None):
-        if rand_uv is None:
-            rand_uv = torch.rand_like(wo[..., :2])
-            
-        # Map 2D uniform random variables to a uniform hemisphere distribution
-        # to correctly match the 1 / (2 * PI) PDF evaluation
-        u1 = rand_uv[..., 0:1]
-        u2 = rand_uv[..., 1:2]
-
-        z = u1
-        sin_theta = torch.sqrt(torch.clamp(1.0 - z**2, min=0.0))
-        phi = 2.0 * math.pi * u2
-
-        x = sin_theta * torch.cos(phi)
-        y = sin_theta * torch.sin(phi)
-        
-        wi = torch.cat((x, y, z), dim=-1)
-
-        return wi, self.eval(wo, wi), self.pdf(wo, wi)
-
-    def eval(self, wo: torch.Tensor, wi: torch.Tensor):
-        # Evaluate the Lambertian reflectance model
-        cos_theta = wi[..., 2:3].clamp(min=0.0)
-        return self.albedo / math.pi * cos_theta
-
-    def pdf(self, wo: torch.Tensor, wi: torch.Tensor):
-        # Evaluate the PDF for sampling a direction in the hemisphere (1 / 2 PI)
-        cos_theta = wi[..., 2:3]
-        return torch.where(
-            cos_theta > 0,
-            torch.full_like(cos_theta, 1.0 / (2.0 * math.pi)),
-            torch.zeros_like(cos_theta),
-        )
-
-
-class MetallicBSDF(BSDF):
-    """Cook-Torrance microfacet specular BRDF with GGX distribution and Smith masking-shadowing."""
-
-    def __init__(self, albedo: torch.Tensor, roughness: torch.Tensor, device=None):
-        self.albedo = albedo
-        self.roughness = roughness
-        self.device = device
-
-    def _alpha2(self, wo: torch.Tensor) -> torch.Tensor:
-        alpha = torch.clamp(self.roughness ** 2, min=1e-4, max=1.0)
-        while alpha.ndim < wo.ndim:
-            alpha = alpha.unsqueeze(-1)
-        return alpha ** 2
-
-    def sample(self, wo: torch.Tensor, rand_uv: torch.Tensor = None):
-        if rand_uv is None:
-            rand_uv = torch.rand_like(wo[..., :2])
-
-        alpha2 = self._alpha2(wo)
-
-        u1 = rand_uv[..., 0:1].clamp(1e-5, 1.0 - 1e-5)
-        u2 = rand_uv[..., 1:2]
-
-        # Sample microfacet normal h from GGX distribution
-        cos_theta_h = torch.sqrt((1.0 - u1) / (u1 * (alpha2 - 1.0) + 1.0)).clamp(0.0, 1.0)
-        sin_theta_h = torch.sqrt(torch.clamp(1.0 - cos_theta_h ** 2, min=0.0))
-        phi_h = 2.0 * math.pi * u2
-
-        h = torch.cat((sin_theta_h * torch.cos(phi_h), sin_theta_h * torch.sin(phi_h), cos_theta_h), dim=-1)
-
-        # Reflect outgoing direction wo across microfacet normal h
-        cos_d = (wo * h).sum(dim=-1, keepdim=True).clamp(min=0.0)
-        wi = normalize(2.0 * cos_d * h - wo)
-
-        return wi, self.eval(wo, wi), self.pdf(wo, wi)
-
-    def eval(self, wo: torch.Tensor, wi: torch.Tensor):
-        alpha2 = self._alpha2(wo)
-
-        cos_o = wo[..., 2:3]
-        cos_i = wi[..., 2:3]
-
-        h = normalize(wo + wi)
-        cos_h = h[..., 2:3].clamp(min=0.0)
-        cos_d = (wo * h).sum(dim=-1, keepdim=True).clamp(min=0.0)
-
-        # GGX (Trowbridge-Reitz) Normal Distribution Function D(h)
-        denom_d = math.pi * (cos_h ** 2 * (alpha2 - 1.0) + 1.0) ** 2
-        D = alpha2 / denom_d.clamp_min(1e-8)
-
-        # Schlick Fresnel approximation for conductor
-        albedo = self.albedo
-        while albedo.ndim < wo.ndim:
-            albedo = albedo.unsqueeze(-2)
-        F = albedo + (1.0 - albedo) * (1.0 - cos_d) ** 5
-
-        # Height-correlated Smith masking-shadowing G2
-        safe_cos_o = cos_o.clamp_min(0.0)
-        safe_cos_i = cos_i.clamp_min(0.0)
-        vis = 0.5 / (
-            safe_cos_i * torch.sqrt(alpha2 + (1.0 - alpha2) * safe_cos_o ** 2)
-            + safe_cos_o * torch.sqrt(alpha2 + (1.0 - alpha2) * safe_cos_i ** 2)
-        ).clamp_min(1e-8)
-
-        f_cos = D * F * (vis * safe_cos_i)
-
-        valid = (cos_o > 1e-5) & (cos_i > 1e-5) & (cos_d > 1e-5) & (cos_h > 1e-5)
-        return torch.where(valid, f_cos, torch.zeros_like(f_cos))
-
-    def pdf(self, wo: torch.Tensor, wi: torch.Tensor):
-        alpha2 = self._alpha2(wo)
-
-        cos_o = wo[..., 2:3]
-        cos_i = wi[..., 2:3]
-
-        h = normalize(wo + wi)
-        cos_h = h[..., 2:3].clamp(min=0.0)
-        cos_d = (wo * h).sum(dim=-1, keepdim=True).clamp(min=0.0)
-
-        denom_d = math.pi * (cos_h ** 2 * (alpha2 - 1.0) + 1.0) ** 2
-        D = alpha2 / denom_d.clamp_min(1e-8)
-
-        pdf_val = (D * cos_h) / (4.0 * cos_d.clamp_min(1e-8))
-
-        valid = (cos_o > 1e-5) & (cos_i > 1e-5) & (cos_d > 1e-5) & (cos_h > 1e-5)
-        return torch.where(valid, pdf_val, torch.zeros_like(pdf_val))
-
-
-class MirrorBSDF(BSDF):
-    def __init__(self, albedo: torch.Tensor, device=None):
-        self.albedo = albedo
-        self.device = device
-
-    def sample(self, wo: torch.Tensor, rand_uv: torch.Tensor = None):
-        # reflect the outgoing direction wo to get the incoming direction wi
-        wi = normalize(torch.stack((-wo[..., 0], -wo[..., 1], wo[..., 2]), dim=-1))
-        return wi, self.albedo, torch.ones_like(wi[..., :1])
-
-    def eval(self, wo: torch.Tensor, wi: torch.Tensor):
-        # Evaluate the BSDF value for a perfect mirror reflection
-        return torch.zeros_like(self.albedo)
-
-    def pdf(self, wo: torch.Tensor, wi: torch.Tensor):
-        # dirac delta function, the probability of sampling the exact reflection direction is zero
-        return torch.zeros_like(wo[..., :1])
-
-
-class DielectricBSDF(BSDF):
-    def __init__(self, albedo: torch.Tensor, ior: torch.Tensor, device=None):
+    def __init__(self, bsdf_type, albedo, roughness, ior):
+        self.is_metallic = bsdf_type == BSDFType.METALLIC
+        self.is_dirac = bsdf_type == BSDFType.DIELECTRIC
         self.albedo = albedo
         self.ior = ior
-        self.device = device
 
-    def sample(self, wo: torch.Tensor, rand_uv: torch.Tensor = None):
-        if rand_uv is None:
-            rand_uv = torch.rand_like(wo[..., :2])
-            
-        cos_i = wo[..., 2:3]
-        entering = cos_i > 0
+        # Diffuse surfaces are fully rough, glass is perfectly smooth
+        other_roughness = torch.where(self.is_dirac, 0.0, 1.0)
+        self.roughness = torch.where(self.is_metallic, roughness, other_roughness)
 
-        eta_i = torch.ones_like(self.ior.unsqueeze(-1))
-        eta_t = self.ior.unsqueeze(-1)
-        eta = torch.where(entering, eta_i / eta_t, eta_t / eta_i)
+    def _frame(self, wo, n):
+        # Diffuse and metallic surfaces are two-sided
+        flip = (dot(wo, n) < 0.0) & ~self.is_dirac
+        return Frame(torch.where(flip, -n, n))
 
-        n_z = torch.where(entering, torch.ones_like(cos_i), -torch.ones_like(cos_i))
-        cos_i = cos_i.abs()
+    def sample(self, wo, n):
+        """
+        Sample an incoming direction. Returns wi, the BSDF value f and the pdf.
 
-        r0 = ((eta_i - eta_t) / (eta_i + eta_t)) ** 2
-        fresnel = r0 + (1.0 - r0) * (1.0 - cos_i) ** 5
-
-        sin2_t = eta ** 2 * (1.0 - cos_i ** 2)
-        tir = sin2_t >= 1.0
-        cos_t = torch.sqrt(torch.clamp(1.0 - sin2_t, min=0.0))
-
-        refract = normalize(torch.cat((
-            -eta * wo[..., 0:2],
-            -eta * wo[..., 2:3] + (eta * cos_i - cos_t) * n_z,
-        ), dim=-1))
-
-        reflect = torch.stack((-wo[..., 0], -wo[..., 1], wo[..., 2]), dim=-1)
-
-        # APPENDIX A: Correcting Non-Differentiable Sampling Procedures
-        # Branch using the detached probability to avoid non-differentiable operations
-        fresnel_0 = fresnel.detach()
-        reflect_sample = (rand_uv[..., 0:1] < fresnel_0) | tir
-
-        wi = torch.where(reflect_sample, reflect, refract)
-
-        # Multiply the path by the differentiable weight f(θ) / f(θ_0)
-        weight = torch.where(reflect_sample, 
-                             fresnel / fresnel_0.clamp(min=1e-6), 
-                             (1.0 - fresnel) / (1.0 - fresnel_0).clamp(min=1e-6))
-        weight = torch.where(tir, torch.ones_like(weight), weight)
-
-        # For Dirac BSDFs, we return the path weight as the BSDF value (with pdf=1.0)
-        pdf = torch.ones_like(weight)
-
-        return wi, self.albedo * weight, pdf
-
-    def eval(self, wo: torch.Tensor, wi: torch.Tensor):
-        return torch.zeros_like(self.albedo)
-
-    def pdf(self, wo: torch.Tensor, wi: torch.Tensor):
-        return torch.zeros_like(wo[..., :1])
-
-
-class CompositeBSDF:
-    """
-    Acts as a world-space material orchestrator multiplexing between instances
-    of local-space Base BSDFs. 
-    """
-    def __init__(self, bsdf_type: torch.Tensor, albedo: torch.Tensor, roughness: torch.Tensor, ior: torch.Tensor = None):
-        self.bsdf_type = bsdf_type
-        
-        self.diffuse = DiffuseBSDF(albedo)
-        self.metallic = MetallicBSDF(albedo, roughness)
-        self.dielectric = DielectricBSDF(albedo, ior if ior is not None else torch.ones_like(roughness))
-
-    @property
-    def roughness(self) -> torch.Tensor:
-        """Per-pixel roughness: metallic roughness for metallic surfaces, 0.0 for dielectrics/mirrors, 1.0 for diffuse."""
-        is_m = self.bsdf_type == BSDFType.METALLIC
-        is_d = self.bsdf_type == BSDFType.DIFFUSE
-        # Diffuse is fully rough (1.0). Metallic uses its own roughness. Dielectric and Mirror are perfectly smooth (0.0).
-        return torch.where(
-            is_m, self.metallic.roughness,
-            torch.where(is_d, torch.ones_like(self.metallic.roughness), torch.zeros_like(self.metallic.roughness))
-        )
-        
-    @property
-    def is_dirac(self) -> torch.Tensor:
-        """Returns True for purely specular Dirac BSDFs (Dielectric and Mirror)."""
-        # CompositeBSDF currently supports Dielectric as its only Dirac delta BSDF.
-        return (self.bsdf_type == BSDFType.DIELECTRIC).unsqueeze(-1)
-        
-    def _frames(self, wo: torch.Tensor, normal: torch.Tensor):
-        normal = normalize(normal)
-        # Determine the oriented normal based on the outgoing direction
-        oriented = torch.where((normal * wo).sum(-1, keepdim=True) >= 0, normal, -normal)
-
-        return Frame(oriented), Frame(normal)
-
-    def sample(self, wo: torch.Tensor, normal: torch.Tensor, rand_uv: torch.Tensor = None):
-        frame, dielectric_frame = self._frames(wo, normal)
-
-        # Convert world-space directions to local-space for each BSDF
+        wi and pdf are detached, except for glass, where wi depends on the parameters.
+        """
+        u = torch.rand_like(wo[..., :2])
+        frame = self._frame(wo, n)
         wo_local = frame.to_local(wo)
-        wo_dielectric = dielectric_frame.to_local(wo)
 
-        if rand_uv is None:
-            rand_uv = torch.rand_like(wo_local[..., :2])
+        with torch.no_grad():
+            wi_metallic = ggx_sample(wo_local, self.roughness, u)
+            wi_diffuse = diffuse_sample(u)
+            wi = frame.to_world(torch.where(self.is_metallic, wi_metallic, wi_diffuse))
+            pdf = torch.where(self.is_dirac, 1.0, self.pdf(wo, n, wi))
 
-        # Sample each BSDF and combine based on material properties
-        wi_d, f_d, p_d = self.diffuse.sample(wo_local, rand_uv)
-        wi_m, f_m, p_m = self.metallic.sample(wo_local, rand_uv)
-        wi_r, f_r, p_r = self.dielectric.sample(wo_dielectric, rand_uv)
+        f = self.eval(wo, n, wi)
 
-        is_m = (self.bsdf_type == BSDFType.METALLIC).unsqueeze(-1)
-        is_d = (self.bsdf_type == BSDFType.DIELECTRIC).unsqueeze(-1)
+        if self.is_dirac.any():
+            wi_glass, f_glass = dielectric_sample(self.albedo, self.ior, wo_local, u)
+            wi = torch.where(self.is_dirac, frame.to_world(wi_glass), wi)
+            f = torch.where(self.is_dirac, f_glass, f)
 
-        # Select the appropriate sampled direction, BSDF value, and PDF based on material properties
-        wi = torch.where(
-            is_m,
-            frame.to_world(wi_m),
-            torch.where(is_d, dielectric_frame.to_world(wi_r), frame.to_world(wi_d)),
-        )
-        f = torch.where(is_m, f_m, torch.where(is_d, f_r, f_d))
-        pdf = torch.where(is_m, p_m, torch.where(is_d, p_r, p_d))
+        return wi, f, pdf
 
-        # Return the sampled world-space direction, BSDF value, and PDF value
-        return wi, torch.nan_to_num(f), torch.nan_to_num(pdf)
+    def eval(self, wo, n, wi):
+        """BSDF value times cosine. Always 0 for glass."""
+        frame = self._frame(wo, n)
+        wo = frame.to_local(wo)
+        wi = frame.to_local(wi)
 
-    def eval(self, wo: torch.Tensor, normal: torch.Tensor, wi: torch.Tensor):
-        frame, dielectric_frame = self._frames(wo, normal)
+        f_metallic = ggx_eval(self.albedo, self.roughness, wo, wi)
+        f_diffuse = diffuse_eval(self.albedo, wi)
 
-        # Convert world-space directions to local-space for each BSDF
-        wo_local = frame.to_local(wo)
-        wi_local = frame.to_local(wi)
+        f = torch.where(self.is_metallic, f_metallic, f_diffuse)
+        return torch.where(self.is_dirac, 0.0, f)
 
-        # Convert world-space directions to local-space for the dielectric BSDF
-        wo_dielectric = dielectric_frame.to_local(wo)
-        wi_dielectric = dielectric_frame.to_local(wi)
+    def pdf(self, wo, n, wi):
+        """Density of sampling wi. Always 0 for glass."""
+        frame = self._frame(wo, n)
+        wo = frame.to_local(wo)
+        wi = frame.to_local(wi)
 
-        is_m = (self.bsdf_type == BSDFType.METALLIC).unsqueeze(-1)
-        is_d = (self.bsdf_type == BSDFType.DIELECTRIC).unsqueeze(-1)
+        pdf_metallic = ggx_pdf(self.roughness, wo, wi)
+        pdf_diffuse = diffuse_pdf(wi)
 
-        # Evaluate the BSDFs for each type and combine based on material properties
-        f_d = self.diffuse.eval(wo_local, wi_local)
-        f_m = self.metallic.eval(wo_local, wi_local)
-        f_r = self.dielectric.eval(wo_dielectric, wi_dielectric)
-
-        value = torch.where(is_m, f_m, torch.where(is_d, f_r, f_d))
-        return torch.nan_to_num(value)
-
-    def pdf(self, wo: torch.Tensor, normal: torch.Tensor, wi: torch.Tensor):
-        frame, dielectric_frame = self._frames(wo, normal)
-
-        # Convert world-space directions to local-space for each BSDF
-        wo_local = frame.to_local(wo)
-        wi_local = frame.to_local(wi)
-
-        # Convert world-space directions to local-space for the dielectric BSDF
-        wo_dielectric = dielectric_frame.to_local(wo)
-        wi_dielectric = dielectric_frame.to_local(wi)
-
-        is_m = (self.bsdf_type == BSDFType.METALLIC).unsqueeze(-1)
-        is_d = (self.bsdf_type == BSDFType.DIELECTRIC).unsqueeze(-1)
-
-        # Evaluate the PDFs for each type and combine based on material properties
-        p_d = self.diffuse.pdf(wo_local, wi_local)
-        p_m = self.metallic.pdf(wo_local, wi_local)
-        p_r = self.dielectric.pdf(wo_dielectric, wi_dielectric)
-
-        value = torch.where(is_m, p_m, torch.where(is_d, p_r, p_d))
-        return torch.nan_to_num(value)
+        pdf = torch.where(self.is_metallic, pdf_metallic, pdf_diffuse)
+        return torch.where(self.is_dirac, 0.0, pdf)

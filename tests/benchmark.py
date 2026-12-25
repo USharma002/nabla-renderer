@@ -1,9 +1,15 @@
 import os
+import sys
 import time
 import gc
 import torch
 import pandas as pd
 import matplotlib.pyplot as plt
+
+current_dir = os.path.dirname(os.path.abspath(__file__))
+project_root = os.path.abspath(os.path.join(current_dir, '..'))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
 
 from diff_render import load_scene_from_xml, PathTracer, PRBPathTracer, RBPathTracer
 
@@ -19,6 +25,78 @@ def get_vram_usage():
     if torch.cuda.is_available():
         return torch.cuda.max_memory_allocated() / (1024 ** 2)  # MB
     return 0.0
+
+
+METHODS = {
+    'AD': 'Automatic Differentiation',
+    'PRB': 'Path Replay Backpropagation',
+    'RB': 'Radiative Backpropagation',
+}
+
+THEMES = {
+    'light': {
+        'text': '#1d1d1f',
+        'grid': '#d8d8de',
+        'bars': ['#257de0', '#f47230', '#00b894'],
+    },
+    'dark': {
+        'text': '#e3e3e8',
+        'grid': '#3a3a44',
+        'bars': ['#338ced', '#e76624', '#00a888'],
+    },
+}
+
+
+def plot_bars(ax, df, column, number_format, theme):
+    """One group of bars per sample count, one bar per method."""
+    bar_width = 0.25
+    spacing = 0.27
+    table = df.pivot(index='SPP', columns='Method', values=column)
+
+    for i, (method, label) in enumerate(METHODS.items()):
+        values = table[method]
+        x = [group + (i - 1) * spacing for group in range(len(values))]
+        bars = ax.bar(x, values, width=bar_width, color=theme['bars'][i], label=label)
+        ax.bar_label(bars, fmt=number_format, padding=3, fontsize=9, color=theme['text'])
+
+    ax.set_xticks(range(len(table)), table.index)
+    ax.set_xlabel('Samples per pixel', color=theme['text'])
+    ax.margins(y=0.1)
+
+    ax.yaxis.set_major_formatter('{x:,.0f}')
+    ax.grid(axis='y', color=theme['grid'], linewidth=0.8)
+    ax.set_axisbelow(True)
+    ax.tick_params(length=0, colors=theme['text'])
+    ax.spines[['top', 'right', 'left']].set_visible(False)
+    ax.spines['bottom'].set_color(theme['grid'])
+
+
+def plot_results(df, path, theme):
+    """Plot memory and time for a single resolution."""
+    fig, (ax_memory, ax_time) = plt.subplots(1, 2, figsize=(10, 4.2))
+
+    plot_bars(ax_memory, df, 'VRAM (MB)', '{:,.0f}', theme)
+    ax_memory.set_title('Peak memory (MB)', color=theme['text'], fontweight='bold', pad=12)
+
+    plot_bars(ax_time, df, 'Time (s)', '{:.1f}', theme)
+    ax_time.set_title('Time (seconds)', color=theme['text'], fontweight='bold', pad=12)
+
+    handles, labels = ax_memory.get_legend_handles_labels()
+    fig.legend(handles, labels, loc='upper center', ncol=3, frameon=False, labelcolor=theme['text'])
+    fig.tight_layout(rect=(0, 0, 1, 0.92), w_pad=3)
+
+    fig.savefig(path, transparent=True)
+    plt.close(fig)
+
+
+def save_figures(df):
+    """Write the figure of the docs and the README, for light and dark pages."""
+    df = df[df['Resolution'] == df['Resolution'].max()]
+
+    for name, theme in THEMES.items():
+        path = os.path.join(project_root, "docs", "images", f"benchmark_{name}.svg")
+        plot_results(df, path, theme)
+        print(f"Saved benchmark figure to: {path}")
 
 
 def run_benchmark():
@@ -41,14 +119,16 @@ def run_benchmark():
         for spp in spps:
             print(f"\nRes: {res}x{res} | SPP: {spp}")
             bench_methods = {
-                'AD': PathTracer(max_depth=3, num_samples=spp),
-                'PRB': PRBPathTracer(max_depth=3, num_samples=spp),
-                'RB': RBPathTracer(max_depth=3, num_samples=spp)
+                'AD': PathTracer,
+                'PRB': PRBPathTracer,
+                'RB': RBPathTracer
             }
             
-            for name, integrator in bench_methods.items():
+            for name, integrator_class in bench_methods.items():
                 reset_memory()
                 
+                # Create it here, so that the samples stored by PRB are freed before RB runs
+                integrator = integrator_class(max_depth=3, num_samples=spp)
                 scene, cam, _ = load_scene_from_xml(scene_path, device=device, override_res=res)
                 
                 # Target something to require grad
@@ -109,37 +189,7 @@ def run_benchmark():
     df.to_csv(tests_csv_path, index=False)
     print(f"\nSaved CSV results to:\n - {csv_path}\n - {tests_csv_path}")
 
-    # --- Plotting ---
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-
-    # Plot for the highest resolution
-    max_res = resolutions[-1]
-    df_res = df[df['Resolution'] == max_res]
-
-    # 1. VRAM plot
-    for name in df['Method'].unique():
-        subset = df_res[df_res['Method'] == name]
-        axes[0].plot(subset['SPP'], subset['VRAM (MB)'], marker='o', label=name)
-    axes[0].set_title(f"VRAM Usage vs SPP (Res: {max_res}x{max_res})")
-    axes[0].set_xlabel("Samples Per Pixel (SPP)")
-    axes[0].set_ylabel("Peak VRAM (MB)")
-    axes[0].legend()
-    axes[0].grid(True, linestyle='--', alpha=0.7)
-
-    # 2. Time plot
-    for name in df['Method'].unique():
-        subset = df_res[df_res['Method'] == name]
-        axes[1].plot(subset['SPP'], subset['Time (s)'], marker='o', label=name)
-    axes[1].set_title(f"Execution Time vs SPP (Res: {max_res}x{max_res})")
-    axes[1].set_xlabel("Samples Per Pixel (SPP)")
-    axes[1].set_ylabel("Time (s)")
-    axes[1].legend()
-    axes[1].grid(True, linestyle='--', alpha=0.7)
-
-    plot_path = os.path.join(out_dir, "vram_time_plot.png")
-    plt.tight_layout()
-    plt.savefig(plot_path, bbox_inches='tight')
-    print(f"Saved benchmark plot to: {plot_path}")
+    save_figures(df)
 
     return df
 

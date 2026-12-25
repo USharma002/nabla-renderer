@@ -1,0 +1,99 @@
+site_name: Nabla
+site_description: A differentiable renderer in PyTorch
+site_url: https://usharma002.github.io/nabla-renderer/
+repo_url: https://github.com/USharma002/nabla-renderer
+repo_name: USharma002/nabla-renderer
+edit_uri: edit/main/docs/
+use_directory_urls: false
+exclude_docs: |
+  overrides/
+
+theme:
+  name: material
+  custom_dir: docs/overrides
+  font: false
+  logo: images/nabla.svg
+  favicon: images/nabla.svg
+  features:
+    - toc.integrate
+    - navigation.footer
+    - navigation.top
+    - search.highlight
+    - content.action.edit
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+
+extra_css:
+  - katex/katex.min.css
+  - stylesheets/extra.css
+
+extra_javascript:
+  - katex/katex.min.js
+  - katex/contrib/auto-render.min.js
+  - javascripts/math.js
+  - javascripts/figures.js
+  - javascripts/menu.js
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+      toc_depth: 3
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.superfences
+
+nav:
+  - Home: index.md
+  - Gallery: gallery.md
+  - Guides:
+    - Inverse rendering: guides/inverse-rendering.md
+    - Choosing an integrator: guides/choosing.md
+    - Checking gradients: guides/checking-gradients.md
+  - Features:
+    - Feature list: features/list.md
+    - Scene loading: features/scene-loading.md
+    - Scene parameters: features/parameters.md
+    - Meshes: features/meshes.md
+    - Ray intersection: features/intersection.md
+    - Camera: features/camera.md
+    - Textures and normal maps: features/textures.md
+    - BSDFs:
+      - bsdfs/index.md
+      - Diffuse: bsdfs/diffuse.md
+      - Metallic: bsdfs/metallic.md
+      - Dielectric: bsdfs/dielectric.md
+    - Integrators:
+      - integrators/index.md
+      - Path tracer (AD): integrators/path.md
+      - Path replay (PRB): integrators/prb.md
+      - Radiative backpropagation (RB): integrators/rb.md
+      - Reparameterization: integrators/reparam.md
+      - Warped-area sampling: integrators/warp.md
+    - Benchmarks: features/benchmarks.md
+  - API reference:
+    - Scene: api/scene.md
+    - Meshes: api/mesh.md
+    - Camera and rays: api/camera.md
+    - BSDFs: api/bsdf.md
+    - Textures: api/textures.md
+    - Integrators: api/integrators.md
+    - BVH: api/bvh.md
+    - Math: api/math.md

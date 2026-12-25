@@ -1,6 +1,11 @@
 import torch
 
-def normalize(x, dim=-1, eps=1e-6):
-    # normalize with a small epsilon to avoid division by zero
-    norm = torch.sqrt(torch.sum(x * x, dim=dim, keepdim=True) + eps)
-    return x / norm
+
+def dot(a, b):
+    return (a * b).sum(dim=-1, keepdim=True)
+
+
+def normalize(x, eps=1e-20):
+    # A larger eps would shorten the normals of very small triangles
+    length = torch.sqrt(dot(x, x) + eps)
+    return x / length

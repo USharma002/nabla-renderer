@@ -5,7 +5,7 @@
     </camera>
     
     <!-- Flat Overhead Light -->
-    <shape type="obj">
+    <shape type="obj" id="light">
         <string name="filename" value="light.obj"/>
         <emitter type="area">
             <rgb name="radiance" value="0.2, 0.2, 0.2"/>
@@ -13,7 +13,7 @@
     </shape>
 
     <!-- Angled Light for Highlights/Shadows -->
-    <shape type="obj">
+    <shape type="obj" id="sphere">
         <string name="filename" value="../planets/sphere.obj"/>
         <transform>
             <scale value="0.2"/>
@@ -25,7 +25,7 @@
     </shape>
     
     <!-- Floor with Texture and Target Normal Map -->
-    <shape type="obj">
+    <shape type="obj" id="floor">
         <string name="filename" value="floor.obj"/>
         <bsdf type="diffuse">
 

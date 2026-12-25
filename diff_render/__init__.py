@@ -1,23 +1,23 @@
-from .scene_parser import load_scene_from_xml
+from .camera import Camera
+from .mesh import Mesh
+from .parameters import SceneParameters
 from .path import PathTracer
 from .prb import PRBPathTracer
 from .rb import RBPathTracer
 from .reparam import ReparamPathTracer
-from .warp import WarpPathTracer, boundary_test
-from .vmf import vmf_sample, vmf_pdf
 from .scene import Scene
-from .camera import Camera
+from .scene_parser import load_scene_from_xml
+from .warp import WarpPathTracer
 
 __all__ = [
-    'load_scene_from_xml',
+    'Camera',
+    'Mesh',
     'PathTracer',
     'PRBPathTracer',
     'RBPathTracer',
     'ReparamPathTracer',
-    'WarpPathTracer',
-    'boundary_test',
-    'vmf_sample',
-    'vmf_pdf',
     'Scene',
-    'Camera'
+    'SceneParameters',
+    'WarpPathTracer',
+    'load_scene_from_xml',
 ]
