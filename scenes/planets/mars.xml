@@ -22,7 +22,7 @@
         </transform>
         <bsdf type="metallic">
             <color name="albedo" value="0.85 0.85 0.9"/>
-            <float name="roughness" value="0.10"/>
+            <float name="roughness" value="0.05"/>
         </bsdf>
     </mesh>
 

@@ -3,7 +3,7 @@
 A differentiable renderer in PyTorch · [GitHub](https://github.com/USharma002/nabla-renderer) · [Blog post](https://usharma002.github.io/posts/intro-to-differentiable-rendering/)
 
 <figure>
-<img alt="A metal nabla symbol, half render and half gradient image" src="images/nabla_split.jpg"/>
+<img class="hero" alt="A metal teapot, half render and half gradient image" src="images/teapot_split.jpg"/>
 <figcaption>A render and its gradient image. <a href="gallery.html">View the gallery</a></figcaption>
 </figure>
 

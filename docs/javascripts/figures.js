@@ -7,7 +7,7 @@ function setupCompare(box) {
   box.append(v);
   if (n > 2) box.append(h);
   const labels = imgs.map(img => {
-    const l = Object.assign(document.createElement('div'), { className: 'label', textContent: img.alt });
+    const l = Object.assign(document.createElement('div'), { className: `label ${img.className}`, textContent: img.alt });
     box.append(l);
     return l;
   });
@@ -31,22 +31,12 @@ function setupCompare(box) {
   };
   box.addEventListener('pointermove', move);
   box.addEventListener('pointerdown', e => { box.setPointerCapture(e.pointerId); move(e); });
-  set(0.5, 0.5);
-}
 
-// .switch: one image at a time, chosen by a button per image
-function setupSwitch(box) {
-  const imgs = [...box.querySelectorAll('img')];
-  const tabs = Object.assign(document.createElement('div'), { className: 'tabs' });
-  const buttons = imgs.map(img => Object.assign(document.createElement('button'), { textContent: img.alt }));
-  const select = i => imgs.forEach((img, j) => { img.classList.toggle('on', i === j); buttons[j].classList.toggle('on', i === j); });
-  buttons.forEach((b, i) => b.addEventListener('click', () => select(i)));
-  tabs.append(...buttons);
-  box.prepend(tabs);
-  select(0);
+  // Start in the center, or at data-start="x y"
+  const [x, y] = (box.dataset.start || '0.5 0.5').split(' ').map(Number);
+  set(x, y);
 }
 
 document$.subscribe(() => {
   document.querySelectorAll('.compare').forEach(setupCompare);
-  document.querySelectorAll('.switch').forEach(setupSwitch);
 });

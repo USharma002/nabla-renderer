@@ -91,11 +91,6 @@
 .md-typeset figcaption { color: var(--muted); font-size: 0.88em; font-style: normal; max-width: none; margin: 0.5em 0 0; text-align: center; }
 img.thumb { width: 128px; display: block; outline: 1px solid var(--frame); }
 
-.render-gallery figure { margin: 0 0 2.4em; }
-.render-gallery figure > a, .render-gallery img { display: block; width: 100%; }
-.render-gallery img { height: auto; }
-.render-gallery figcaption { font: 13px/1.5 var(--md-text-font-family); }
-
 /* figures from the blog post: line art is inverted on dark pages */
 .md-typeset figure.paper > img { outline: 0; max-width: 40rem; margin: 0 auto; }
 .md-typeset figure.paper.small > img { max-width: 22rem; }
@@ -103,16 +98,19 @@ img.thumb { width: 128px; display: block; outline: 1px solid var(--frame); }
 .md-typeset figure.pair > div { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; }
 .md-typeset figure.pair img { width: 100%; }
 
+/* home page image */
+.md-typeset figure > img.hero { max-width: min(30rem, 100%); margin: 0 auto; }
+
 /* plots come in a light and a dark version */
 .md-typeset figure.plot > img { outline: 0; }
 [data-md-color-scheme="default"] .only-dark, [data-md-color-scheme="slate"] .only-light { display: none !important; }
 
 /* figures next to each other; single comparisons do not need the whole column */
 .md-typeset .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 1.2rem; align-items: start; margin: 1.6em 0; }
-.md-typeset .row.two { grid-template-columns: 1fr 1fr; }
+.md-typeset .row.wide { grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); }
 .md-typeset .row > figure { margin: 0; }
 .md-typeset .katex-display { margin: 0.4em 0; }
-.md-typeset figure > .compare, .md-typeset figure > .switch { max-width: 26rem; margin: 0 auto; }
+.md-typeset figure > .compare { max-width: 26rem; margin: 0 auto; }
 
 /* image comparison: 2 images left | right, 3 = two on top and one below, 4 = quadrants */
 .compare:has(img:nth-of-type(3)) { touch-action: none; }
@@ -124,17 +122,8 @@ img.thumb { width: 128px; display: block; outline: 1px solid var(--frame); }
 .compare .hline { left: 0; right: 0; height: 1px; }
 .compare .label { position: absolute; line-height: 1.2; font: 13px Verdana, sans-serif; color: #fff; text-shadow: 0 0 3px #000, 0 0 2px #000; padding: 6px 8px; pointer-events: none; white-space: nowrap; }
 /* pale images, such as gradients */
-.compare.pale .label { color: #1d1d1f; text-shadow: 0 0 3px #fff, 0 0 2px #fff; }
+.compare.pale .label, .compare .label.pale { color: #1d1d1f; text-shadow: 0 0 3px #fff, 0 0 2px #fff; }
 .compare.pale .vline, .compare.pale .hline { background: #1d1d1f; box-shadow: none; }
-
-/* image switcher: one image at a time, a button per image */
-.switch .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-.switch .tabs button { font: 0.85em Consolas, Menlo, monospace; padding: 4px 12px; border: 1px solid var(--line);
-                       border-radius: 4px; background: var(--page); color: var(--ink); cursor: pointer; }
-.switch .tabs button:hover { background: var(--side-hover); }
-.switch .tabs button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
-.md-typeset .switch img { width: 100%; display: none; outline: 1px solid var(--frame); }
-.md-typeset .switch img.on { display: block; }
 
 /* left menu: groups open and close, API pages list their entries */
 @media screen and (max-width: 76.234375em) {

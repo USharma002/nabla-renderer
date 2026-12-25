@@ -65,7 +65,7 @@ For moving silhouettes, the table compares the derivative images of a glowing sp
 The derivative of the teapot image, with both boundary methods, plain autodiff and finite differences:
 
 <figure>
-<div class="compare pale">
+<div class="compare pale" data-start="0.5 0.62">
 <img alt="Finite differences" src="../images/boundary_fd_grad.jpg"/>
 <img alt="Warped-area sampling" src="../images/boundary_warp_jvp.jpg"/>
 <img alt="Reparameterization" src="../images/boundary_reparam_jvp.jpg"/>

@@ -1,42 +1,40 @@
 # Gallery
 
-<div class="render-gallery">
-<figure>
-  <a href="images/nabla_split.jpg"><img src="images/nabla_split.jpg" width="1920" height="640" alt="A blue metal nabla symbol in a studio, with its gradient image in the lower right half"/></a>
-  <figcaption>Nabla · Render and gradient map</figcaption>
-</figure>
+Slide over an image to compare the render with its gradients. Red pixels get brighter as the parameter grows, blue ones darker.
 
-<div class="row two">
+<div class="row wide">
 <figure>
-  <a href="images/teapot_split.jpg"><img src="images/teapot_split.jpg" width="1024" height="1024" loading="lazy" alt="A metal teapot, with its gradient image in the lower right half"/></a>
-  <figcaption>Teapot · Render and gradient of a horizontal shift</figcaption>
+<div class="compare" data-start="0.5 0.7">
+<img alt="Render" src="images/teapot_base.jpg"/>
+<img class="pale" alt="Shift" src="images/grad_teapot_shift.jpg"/>
+<img class="pale" alt="Roughness" src="images/grad_teapot_roughness.jpg"/>
+</div>
+<figcaption>Metal teapot: moving it sideways, and making it rougher</figcaption>
 </figure>
 <figure>
-  <a href="images/cbox_bunny.jpg"><img src="images/cbox_bunny.jpg" width="1024" height="1024" loading="lazy" alt="The Stanford bunny in a Cornell box"/></a>
-  <figcaption>Cornell box with the Stanford bunny</figcaption>
+<div class="compare" data-start="0.4 0.57">
+<img alt="Render" src="images/cbox_bunny.jpg"/>
+<img class="pale" alt="Shift" src="images/grad_bunny_shift.jpg"/>
+<img class="pale" alt="Red albedo" src="images/grad_bunny_albedo.jpg"/>
+</div>
+<figcaption>Stanford bunny: moving it sideways, and making it redder</figcaption>
 </figure>
 <figure>
-  <a href="images/box_cubes.jpg"><img src="images/box_cubes.jpg" width="1024" height="1024" loading="lazy" alt="A red and a blue box on a rough metal floor"/></a>
-  <figcaption>Box Cubes · Rough metal floor and wall</figcaption>
+<div class="compare" data-start="0.32 0.75">
+<img alt="Render" src="images/box_cubes.jpg"/>
+<img class="pale" alt="Cube shift" src="images/grad_cube_shift.jpg"/>
+<img class="pale" alt="Floor roughness" src="images/grad_floor_roughness.jpg"/>
+</div>
+<figcaption>Box Cubes: moving the red cube, and making the floor rougher</figcaption>
 </figure>
 <figure>
-  <a href="images/planet_target.jpg"><img src="images/planet_target.jpg" width="1024" height="1024" loading="lazy" alt="Earth surrounded by mirrors"/></a>
-  <figcaption>Earth between mirrors · The target of the <a href="guides/inverse-rendering.html#recover-a-texture">texture optimization</a></figcaption>
+<div class="compare">
+<img alt="Initial" src="images/planet_initial.jpg"/>
+<img alt="Result" src="images/planet_final.jpg"/>
+<img alt="Target" src="images/planet_target.jpg"/>
+</div>
+<figcaption>Planet: its texture, <a href="guides/inverse-rendering.html#recover-a-texture">optimized</a> from Mars to Earth</figcaption>
 </figure>
 </div>
-</div>
 
-## Gradient maps
-
-Derivatives of the image. Red pixels get brighter, blue ones darker.
-<figure>
-<div class="switch">
-<img alt="Bunny: shift" src="images/grad_bunny_shift.jpg"/>
-<img alt="Bunny: red albedo" src="images/grad_bunny_albedo.jpg"/>
-<img alt="Cube: shift" src="images/grad_cube_shift.jpg"/>
-<img alt="Floor: roughness" src="images/grad_floor_roughness.jpg"/>
-<img alt="Teapot: shift" src="images/grad_teapot_shift.jpg"/>
-<img alt="Teapot: roughness" src="images/grad_teapot_roughness.jpg"/>
-</div>
-<figcaption>Moving an object changes the image along its silhouette, its shadow and its reflections. Changing a material changes the whole surface.</figcaption>
-</figure>
+Moving an object changes the image along its silhouette, its shadow and its reflections. Changing a material changes the whole surface.
